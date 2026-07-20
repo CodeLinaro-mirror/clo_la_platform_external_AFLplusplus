@@ -5,11 +5,12 @@
    Originally written by Michal Zalewski
 
    Now maintained by Marc Heuse <mh@mh-sec.de>,
-                        Heiko Eißfeldt <heiko.eissfeldt@hexco.de> and
-                        Andrea Fioraldi <andreafioraldi@gmail.com>
+                     Dominik Meier <mail@dmnk.co>,
+                     Andrea Fioraldi <andreafioraldi@gmail.com>, and
+                     Heiko Eissfeldt <heiko.eissfeldt@hexco.de>
 
    Copyright 2016, 2017 Google Inc. All rights reserved.
-   Copyright 2019-2024 AFLplusplus Project. All rights reserved.
+   Copyright 2019-2026 AFLplusplus Project. All rights reserved.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -24,7 +25,12 @@
  */
 
 #include "afl-fuzz.h"
+#include "afl-ijon-min.h"
+#include "alloc-inl.h"
 #include "cmplog.h"
+#include <sys/stat.h>
+#include <errno.h>
+#include "asanfuzz.h"
 #include "common.h"
 #include <limits.h>
 #include <stdlib.h>
@@ -34,6 +40,81 @@
   #include <fcntl.h>
   #include <sys/ipc.h>
   #include <sys/shm.h>
+#endif
+#ifdef HAVE_ZLIB
+
+  #define ck_gzread(fd, buf, len, fn)                                       \
+    do {                                                                    \
+                                                                            \
+      s32 _len = (s32)(len);                                                \
+      s32 _res = gzread(fd, buf, _len);                                     \
+      if (_res != _len) {                                                   \
+                                                                            \
+        if (afl->afl_env.afl_force_fastresume) {                            \
+                                                                            \
+          FATAL(                                                            \
+              "cannot force loading fastresume.bin due different coverage " \
+              "map sizes");                                                 \
+                                                                            \
+        } else {                                                            \
+                                                                            \
+          RPFATAL(_res, "Short read from %s", fn);                          \
+                                                                            \
+        }                                                                   \
+                                                                            \
+      }                                                                     \
+                                                                            \
+    } while (0)
+
+  #define ck_gzwrite(fd, buf, len, fn)                                    \
+    do {                                                                  \
+                                                                          \
+      if (len <= 0) break;                                                \
+      s32 _written = 0, _off = 0, _len = (s32)(len);                      \
+                                                                          \
+      do {                                                                \
+                                                                          \
+        s32 _res = gzwrite(fd, (buf) + _off, _len);                       \
+        if (_res != _len && (_res > 0 && _written + _res != _len)) {      \
+                                                                          \
+          if (_res > 0) {                                                 \
+                                                                          \
+            _written += _res;                                             \
+            _len -= _res;                                                 \
+            _off += _res;                                                 \
+                                                                          \
+          } else {                                                        \
+                                                                          \
+            RPFATAL(_res, "Short write to %s (%d of %d bytes)", fn, _res, \
+                    _len);                                                \
+                                                                          \
+          }                                                               \
+                                                                          \
+        } else {                                                          \
+                                                                          \
+          break;                                                          \
+                                                                          \
+        }                                                                 \
+                                                                          \
+      } while (1);                                                        \
+                                                                          \
+                                                                          \
+                                                                          \
+    } while (0)
+
+  #include <zlib.h>
+  #define ZLIBOPEN gzopen
+  #define ZLIBREAD ck_gzread
+  #define NZLIBREAD gzread
+  #define ZLIBWRITE ck_gzwrite
+  #define ZLIBCLOSE gzclose
+  #define ZLIB_EXTRA "9"
+#else
+  #define ZLIBOPEN open
+  #define NZLIBREAD read
+  #define ZLIBREAD ck_read
+  #define ZLIBWRITE ck_write
+  #define ZLIBCLOSE close
 #endif
 
 #ifdef __APPLE__
@@ -54,6 +135,7 @@ static void at_exit() {
   ptr = getenv("__AFL_TARGET_PID2");
   if (ptr && *ptr && (pid2 = atoi(ptr)) > 0) {
 
+    /* cmplog fsrv (pid2) was not deinit'ed, so using getpgid(pid2) is fine. */
     pgrp = getpgid(pid2);
     if (pgrp > 0) { killpg(pgrp, SIGTERM); }
     kill(pid2, SIGTERM);
@@ -63,8 +145,9 @@ static void at_exit() {
   ptr = getenv("__AFL_TARGET_PID1");
   if (ptr && *ptr && (pid1 = atoi(ptr)) > 0) {
 
-    pgrp = getpgid(pid1);
-    if (pgrp > 0) { killpg(pgrp, SIGTERM); }
+    /* forkserver (pid1) was deinit'ed by afl_fsrv_deinit,
+     so getpgid(pid1) would fail; use pid1 directly as pgid. */
+    killpg(pid1, SIGTERM);
     kill(pid1, SIGTERM);
 
   }
@@ -100,15 +183,14 @@ static void at_exit() {
 
   if (pid1 > 0) {
 
-    pgrp = getpgid(pid1);
-    if (pgrp > 0) { killpg(pgrp, kill_signal); }
+    killpg(pid1, kill_signal);
     kill(pid1, kill_signal);
 
   }
 
   if (pid2 > 0) {
 
-    pgrp = getpgid(pid1);
+    pgrp = getpgid(pid2);
     if (pgrp > 0) { killpg(pgrp, kill_signal); }
     kill(pid2, kill_signal);
 
@@ -162,6 +244,9 @@ static void usage(u8 *argv0, int more_help) {
       "  -X            - use VM fuzzing (NYX mode - standalone mode)\n"
       "  -Y            - use VM fuzzing (NYX mode - multiple instances mode)\n"
 #endif
+#if defined(__linux__)
+      "  -K dir        - use python script to interact with GUI (GUI mode)\n"
+#endif
       "\n"
 
       "Mutator settings:\n"
@@ -170,18 +255,18 @@ static void usage(u8 *argv0, int more_help) {
       "  -g minlength  - set min length of generated fuzz input (default: 1)\n"
       "  -G maxlength  - set max length of generated fuzz input (default: "
       "%lu)\n"
-      "  -D            - enable (a new) effective deterministic fuzzing\n"
       "  -L minutes    - use MOpt(imize) mode and set the time limit for "
       "entering the\n"
       "                  pacemaker mode (minutes of no new finds). 0 = "
       "immediately,\n"
       "                  -1 = immediately and together with normal mutation.\n"
       "                  Note: this option is usually not very effective\n"
+      "  -u            - enable testcase splicing\n"
       "  -c program    - enable CmpLog by specifying a binary compiled for "
       "it.\n"
       "                  if using QEMU/FRIDA or the fuzzing target is "
       "compiled\n"
-      "                  for CmpLog then use '-c 0'. To disable Cmplog use '-c "
+      "                  for CmpLog then use '-c 0'. To disable CMPLOG use '-c "
       "-'.\n"
       "  -l cmplog_opts - CmpLog configuration values (e.g. \"2ATR\"):\n"
       "                  1=small files, 2=larger files (default), 3=all "
@@ -190,17 +275,22 @@ static void usage(u8 *argv0, int more_help) {
       "                  X=extreme transform solving, R=random colorization "
       "bytes.\n\n"
       "Fuzzing behavior settings:\n"
-      "  -Z            - sequential queue selection instead of weighted "
+      "  -Z             - sequential queue selection instead of weighted "
       "random\n"
-      "  -N            - do not unlink the fuzzing input file (for devices "
+      "  -N             - do not unlink the fuzzing input file (for devices "
       "etc.)\n"
-      "  -n            - fuzz without instrumentation (non-instrumented mode)\n"
-      "  -x dict_file  - fuzzer dictionary (see README.md, specify up to 4 "
-      "times)\n\n"
+      "  -n             - fuzz without instrumentation (non-instrumented "
+      "mode)\n"
+      "  -x dict_file   - fuzzer dictionary (see README.md, specify up to 4 "
+      "times)\n"
+      "  -w san_binary  - Specify the extra sanitizer instrumented binaries,\n"
+      "                   can be specified multiple times.\n"
+      "                   Read docs/SAND.md for details.\n\n"
 
       "Test settings:\n"
       "  -s seed       - use a fixed seed for the RNG\n"
-      "  -V seconds    - fuzz for a specified time then terminate\n"
+      "  -V seconds    - fuzz for a specified time then terminate (fuzz time "
+      "only!)\n"
       "  -E execs      - fuzz for an approx. no. of total executions then "
       "terminate\n"
       "                  Note: not precise and can have several more "
@@ -213,7 +303,8 @@ static void usage(u8 *argv0, int more_help) {
       "  -F path       - sync to a foreign fuzzer queue directory (requires "
       "-M, can\n"
       "                  be specified up to %u times)\n"
-      // "  -d            - skip deterministic fuzzing in -M mode\n"
+      "  -z            - skip the enhanced deterministic fuzzing\n"
+      "                  (note that the old -d and -D flags are ignored.)\n"
       "  -T text       - text banner to show on the screen\n"
       "  -I command    - execute this command/script when a new crash is "
       "found\n"
@@ -252,6 +343,7 @@ static void usage(u8 *argv0, int more_help) {
       "              (must contain abort_on_error=1 and symbolize=0)\n"
       "MSAN_OPTIONS: custom settings for MSAN\n"
       "              (must contain exitcode="STRINGIFY(MSAN_ERROR)" and symbolize=0)\n"
+      "AFL_ALLOW_CORES: allow creating core files of target crashes\n"
       "AFL_AUTORESUME: resume fuzzing if directory specified by -o already exists\n"
       "AFL_BENCH_JUST_ONE: run the target just once\n"
       "AFL_BENCH_UNTIL_CRASH: exit soon when the first crashing input has been found\n"
@@ -262,6 +354,7 @@ static void usage(u8 *argv0, int more_help) {
       "AFL_CYCLE_SCHEDULES: after completing a cycle, switch to a different -p schedule\n"
       "AFL_DEBUG: extra debugging output for Python mode trimming\n"
       "AFL_DEBUG_CHILD: do not suppress stdout/stderr from target\n"
+      "AFL_DISABLE_REDUNDANT: disable any queue item that is redundant\n"
       "AFL_DISABLE_TRIM: disable the trimming of test cases\n"
       "AFL_DUMB_FORKSRV: use fork server without feedback from target\n"
       "AFL_EXIT_WHEN_DONE: exit when all inputs are run and no new finds are found\n"
@@ -283,6 +376,8 @@ static void usage(u8 *argv0, int more_help) {
       "AFL_IGNORE_UNKNOWN_ENVS: don't warn on unknown env vars\n"
       "AFL_IMPORT_FIRST: sync and import test cases from other fuzzer instances first\n"
       "AFL_INPUT_LEN_MIN/AFL_INPUT_LEN_MAX: like -g/-G set min/max fuzz length produced\n"
+      "AFL_INPUT_PLACEHOLDER: custom placeholder string for input file arguments (default: @@)\n"
+      "                      use this when @@ conflicts with your target program's arguments\n"
       "AFL_PIZZA_MODE: 1 - enforce pizza mode, -1 - disable for April 1st,\n"
       "                0 (default) - activate on April 1st\n"
       "AFL_KILL_SIGNAL: Signal ID delivered to child processes on timeout, etc.\n"
@@ -331,7 +426,10 @@ static void usage(u8 *argv0, int more_help) {
       "AFL_STATSD_HOST: change default statsd host (default 127.0.0.1)\n"
       "AFL_STATSD_PORT: change default statsd port (default: 8125)\n"
       "AFL_STATSD_TAGS_FLAVOR: set statsd tags format (default: disable tags)\n"
-      "                        suported formats: dogstatsd, librato, signalfx, influxdb\n"
+      "                        supported formats: dogstatsd, librato, signalfx, influxdb\n"
+      "AFL_FORCE_FASTRESUME: force loading a fast resume file even if the target changed.\n"
+      "AFL_NO_FASTRESUME: do not read or write a fast resume file\n"
+      "AFL_NO_SYNC: disables all syncing\n"
       "AFL_SYNC_TIME: sync time between fuzzing instances (in minutes)\n"
       "AFL_FINAL_SYNC: sync a final time when exiting (will delay the exit!)\n"
       "AFL_NO_CRASH_README: do not create a README in the crashes directory\n"
@@ -377,10 +475,6 @@ static void usage(u8 *argv0, int more_help) {
   SAYF("Compiled with ASAN_BUILD.\n");
 #endif
 
-#ifdef NO_SPLICING
-  SAYF("Compiled with NO_SPLICING.\n");
-#endif
-
 #ifdef FANCY_BOXES_NO_UTF
   SAYF("Compiled without UTF-8 support for line rendering in status screen.\n");
 #endif
@@ -399,6 +493,12 @@ static void usage(u8 *argv0, int more_help) {
 
 #ifdef _AFL_DOCUMENT_MUTATIONS
   SAYF("Compiled with _AFL_DOCUMENT_MUTATIONS.\n");
+#endif
+
+#ifdef _AFL_SPECIAL_PERFORMANCE
+  SAYF(
+      "Compiled with special performance options for this specific system, it "
+      "might not work on other platforms!\n");
 #endif
 
   SAYF("For additional help please consult %s/README.md :)\n\n", doc_path);
@@ -468,6 +568,30 @@ static void fasan_check_afl_preload(char *afl_preload) {
 
 }
 
+/* Throttle syncs by `sync_time` and `sync_interval_cnt`. Pass NULL for
+   sync_interval_cnt to only limit by sync_time. Main node sync time is half of
+   secondary nodes, and a third of SYNC_INTERVAL
+ */
+static void maybe_sync_fuzzers(afl_state_t *afl, u64 cur_time,
+                               u32 *sync_interval_cnt) {
+
+  u64 sync_time = afl->is_main_node ? afl->sync_time >> 1 : afl->sync_time;
+
+  if (unlikely(cur_time > sync_time + afl->last_sync_time)) {
+
+    u32 sync_interval = afl->is_main_node ? SYNC_INTERVAL / 3 : SYNC_INTERVAL;
+
+    if (NULL == sync_interval_cnt ||
+        !((*sync_interval_cnt)++ % sync_interval)) {
+
+      sync_fuzzers(afl);
+
+    }
+
+  }
+
+}
+
 /* Main entry point */
 
 int main(int argc, char **argv_orig, char **envp) {
@@ -480,6 +604,7 @@ int main(int argc, char **argv_orig, char **envp) {
   u8  mem_limit_given = 0, exit_1 = 0, debug = 0,
      extras_dir_cnt = 0 /*, have_p = 0*/;
   char  *afl_preload;
+  char  *san_abstraction;
   char  *frida_afl_preload = NULL;
   char **use_argv;
 
@@ -495,9 +620,20 @@ int main(int argc, char **argv_orig, char **envp) {
 
   }
 
-  if (argc > 1 && strcmp(argv_orig[1], "--help") == 0) {
+  if (argc > 1 && (strcmp(argv_orig[1], "--help") == 0 ||
+                   strncmp(argv_orig[1], "-h", 2) == 0)) {
 
-    usage(argv_orig[0], 1);
+    if (argc == 2 && (strcmp(argv_orig[1], "--help") == 0 ||
+                      strcmp(argv_orig[1], "-h") == 0)) {
+
+      usage(argv_orig[0], 1);
+
+    } else {
+
+      usage(argv_orig[0], 2);
+
+    }
+
     exit(0);
 
   }
@@ -526,6 +662,49 @@ int main(int argc, char **argv_orig, char **envp) {
   if (debug) { afl->fsrv.debug = true; }
   read_afl_environment(afl, envp);
   if (afl->shm.map_size) { afl->fsrv.map_size = afl->shm.map_size; }
+
+  if (afl->afl_env.afl_forksrv_uid_set) {
+
+    afl->fsrv.uid_set = 1;
+    afl->fsrv.uid = afl->afl_env.afl_forksrv_uid;
+
+  }
+
+  if (afl->afl_env.afl_forksrv_gid_set) {
+
+    afl->fsrv.gid_set = 1;
+    afl->fsrv.gid = afl->afl_env.afl_forksrv_gid;
+    afl->fsrv.nb_supl_gids = afl->afl_env.afl_forksrv_nb_supl_gids;
+    afl->fsrv.supl_gids = afl->afl_env.afl_forksrv_supl_gids;
+
+  }
+
+  if (afl->fsrv.uid_set) {
+
+    /* If the UID is modified, allow group to open files and dirs */
+    afl->perm = DEFAULT_PERMISSION | 0060;
+    afl->fsrv.perm = afl->perm;
+    afl->dir_perm = DEFAULT_DIRS_PERMISSION | 0070;
+
+    /* Ensure permissions will be really set*/
+    umask(~(afl->perm | afl->dir_perm));
+
+    /* If the GID is also modified, then change the group of files and dirs */
+    if (afl->fsrv.gid_set) {
+
+      afl->chown_needed = 1;
+      afl->fsrv.chown_needed = 1;
+
+    }
+
+  } else {
+
+    afl->perm = DEFAULT_PERMISSION;
+    afl->fsrv.perm = afl->perm;
+    afl->dir_perm = DEFAULT_DIRS_PERMISSION;
+
+  }
+
   exit_1 = !!afl->afl_env.afl_bench_just_one;
 
   SAYF(cCYA "afl-fuzz" VERSION cRST
@@ -536,10 +715,11 @@ int main(int argc, char **argv_orig, char **envp) {
 
   afl->shmem_testcase_mode = 1;  // we always try to perform shmem fuzzing
 
-  // still available: HjJkKqruvwz
-  while ((opt = getopt(argc, argv,
-                       "+a:Ab:B:c:CdDe:E:f:F:g:G:hi:I:l:L:m:M:nNo:Op:P:QRs:S:t:"
-                       "T:UV:WXx:YZ")) > 0) {
+  // still available: HjJkqrv
+  while ((opt = getopt(
+              argc, argv,
+              "+a:Ab:B:c:CdDe:E:f:F:g:G:hi:I:K:l:L:m:M:nNo:Op:P:QRs:S:t:T:"
+              "uUV:w:WXx:YzZ")) > 0) {
 
     switch (opt) {
 
@@ -599,14 +779,36 @@ int main(int argc, char **argv_orig, char **envp) {
 
       case 'g':
         afl->min_length = atoi(optarg);
+
+        if (afl->min_length < 1) { afl->min_length = 1; }
+        if (afl->min_length >= MAX_FILE) {
+
+          FATAL("Option -g must be below %lu", (long unsigned int)MAX_FILE);
+
+        }
+
         break;
 
       case 'G':
         afl->max_length = atoi(optarg);
+        if (afl->max_length < 4) { afl->max_length = 4; }
+        if (afl->max_length > MAX_FILE) {
+
+          FATAL(
+              "Option -G max value is %lu, change by editing config.h and "
+              "recompiling afl-fuzz.",
+              (long unsigned int)MAX_FILE);
+
+        }
+
         break;
 
       case 'Z':
         afl->old_seed_selection = 1;
+        break;
+
+      case 'u':
+        afl->use_splicing = 1;
         break;
 
       case 'I':
@@ -646,6 +848,21 @@ int main(int argc, char **argv_orig, char **envp) {
 
         }
 
+        break;
+
+      }
+
+      case 'w': {
+
+        if (afl->san_binary_length == MAX_EXTRA_SAN_BINARY) {
+
+          FATAL("Only %d extra sanitizer instrumented binaries are supported.",
+                MAX_EXTRA_SAN_BINARY);
+
+        }
+
+        afl->shm.sanfuzz_mode = 1;
+        afl->san_binary[afl->san_binary_length++] = optarg;
         break;
 
       }
@@ -905,8 +1122,15 @@ int main(int argc, char **argv_orig, char **envp) {
 
         u8 suffix = 'M';
 
-        if (mem_limit_given) { FATAL("Multiple -m options not supported"); }
-        mem_limit_given = 1;
+        if (mem_limit_given) {
+
+          WARNF("Overriding previous -m option.");
+
+        } else {
+
+          mem_limit_given = 1;
+
+        }
 
         if (!optarg) { FATAL("Wrong usage of -m"); }
 
@@ -943,7 +1167,11 @@ int main(int argc, char **argv_orig, char **envp) {
 
         }
 
-        if (afl->fsrv.mem_limit < 5) { FATAL("Dangerously low value of -m"); }
+        if (afl->fsrv.mem_limit && afl->fsrv.mem_limit < 5) {
+
+          FATAL("Dangerously low value of -m");
+
+        }
 
         if (sizeof(rlim_t) == 4 && afl->fsrv.mem_limit > 2000) {
 
@@ -955,20 +1183,17 @@ int main(int argc, char **argv_orig, char **envp) {
 
       break;
 
-      case 'D':                                    /* partial deterministic */
+      case 'd':
+      case 'D':                                        /* old deterministic */
 
-        afl->skip_deterministic = 0;
+        WARNF(
+            "Parameters -d and -D are deprecated, a new enhanced deterministic "
+            "fuzzing is active by default, to disable it use -z");
         break;
 
-      case 'd':                                         /* no deterministic */
+      case 'z':                                         /* no deterministic */
 
-        // this is the default and currently a lot of infrastructure enforces
-        // it (e.g. clusterfuzz, fuzzbench) based on that this feature
-        // originally was bad performance wise. We now have a better
-        // implementation, hence if it is activated, we do not want to
-        // deactivate it by such setups.
-
-        // afl->skip_deterministic = 1;
+        afl->skip_deterministic = 1;
         break;
 
       case 'B':                                              /* load bitmap */
@@ -1048,7 +1273,7 @@ int main(int argc, char **argv_orig, char **envp) {
   #else
       case 'X':
       case 'Y':
-        FATAL("Nyx mode is only availabe on linux...");
+        FATAL("Nyx mode is only available on linux...");
         break;
   #endif
       case 'A':                                           /* CoreSight mode */
@@ -1103,6 +1328,7 @@ int main(int argc, char **argv_orig, char **envp) {
 
         if (afl->unicorn_mode) { FATAL("Multiple -U options not supported"); }
         afl->unicorn_mode = 1;
+        afl->fsrv.unicorn_mode = 1;
 
         if (!mem_limit_given) { afl->fsrv.mem_limit = MEM_LIMIT_UNICORN; }
 
@@ -1232,6 +1458,7 @@ int main(int argc, char **argv_orig, char **envp) {
 
         }
 
+        afl->old_seed_selection = 1;
         u64 limit_time_puppet2 = afl->limit_time_puppet * 60 * 1000;
 
         if ((s32)limit_time_puppet2 < afl->limit_time_puppet) {
@@ -1363,6 +1590,31 @@ int main(int argc, char **argv_orig, char **envp) {
 
         break;
 
+  #ifdef __linux__
+      case 'K':                                                 /* GUI mode */
+        if (afl->fsrv.gui_mode) { FATAL("Multiple -K options not supported"); }
+        if (!optarg || optarg[0] == '-') {
+
+          FATAL(
+              "No directory provided for GUI interaction script. "
+              "Use custom_mutators/guifuzz/guifuzz_clicks.py");
+
+        } else {
+
+          afl->fsrv.gui_python_dir = ck_strdup(optarg);
+          afl->fsrv.gui_mode = 1;
+
+        }
+
+        break;
+
+  #else
+      case 'K':
+        FATAL("GUI mode is only available on linux...");
+        break;
+
+  #endif
+
       default:
         if (!show_help) { show_help = 1; }
 
@@ -1379,7 +1631,9 @@ int main(int argc, char **argv_orig, char **envp) {
   if (afl->is_main_node == 1 && afl->schedule != FAST &&
       afl->schedule != EXPLORE) {
 
-    FATAL("-M is compatible only with fast and explore -p power schedules");
+    WARNF(
+        "When using -M, it is recommended to use only fast or explore -p power "
+        "schedules");
 
   }
 
@@ -1424,19 +1678,13 @@ int main(int argc, char **argv_orig, char **envp) {
   #ifdef __linux__
   if (afl->fsrv.nyx_mode) {
 
-    OKF("AFL++ Nyx mode is enabled (developed and mainted by Sergej Schumilo)");
+    OKF("AFL++ Nyx mode is enabled (developed and maintained by Sergej "
+        "Schumilo)");
     OKF("Nyx is open source, get it at https://github.com/Nyx-Fuzz");
 
   }
 
   #endif
-
-  // silently disable deterministic mutation if custom mutators are used
-  if (!afl->skip_deterministic && afl->afl_env.afl_custom_mutator_only) {
-
-    afl->skip_deterministic = 1;
-
-  }
 
   if (afl->fixed_seed) {
 
@@ -1454,15 +1702,16 @@ int main(int argc, char **argv_orig, char **envp) {
 
   #endif
 
-  configure_afl_kill_signals(&afl->fsrv, afl->afl_env.afl_child_kill_signal,
-                             afl->afl_env.afl_fsrv_kill_signal,
-                             (afl->fsrv.qemu_mode || afl->unicorn_mode
+  configure_afl_kill_signals(
+      &afl->fsrv, afl->afl_env.afl_child_kill_signal,
+      afl->afl_env.afl_fsrv_kill_signal,
+      (afl->fsrv.qemu_mode || afl->unicorn_mode || afl->fsrv.use_fauxsrv
   #ifdef __linux__
-                              || afl->fsrv.nyx_mode
+       || afl->fsrv.nyx_mode
   #endif
-                              )
-                                 ? SIGKILL
-                                 : SIGTERM);
+       )
+          ? SIGKILL
+          : SIGTERM);
 
   setup_signal_handlers();
   check_asan_opts(afl);
@@ -1528,17 +1777,7 @@ int main(int argc, char **argv_orig, char **envp) {
 
   #endif
 
-  if (afl->sync_id) {
-
-    if (strlen(afl->sync_id) > 50) {
-
-      FATAL("sync_id max length is 50 characters");
-
-    }
-
-    fix_up_sync(afl);
-
-  }
+  if (afl->sync_id) { fix_up_sync(afl); }
 
   if (!strcmp(afl->in_dir, afl->out_dir)) {
 
@@ -1558,7 +1797,11 @@ int main(int argc, char **argv_orig, char **envp) {
 
   setenv("__AFL_OUT_DIR", afl->out_dir, 1);
 
-  if (get_afl_env("AFL_DISABLE_TRIM")) { afl->disable_trim = 1; }
+  if (get_afl_env("AFL_DISABLE_TRIM") || get_afl_env("AFL_NO_TRIM")) {
+
+    afl->disable_trim = 1;
+
+  }
 
   if (getenv("AFL_NO_UI") && getenv("AFL_FORCE_UI")) {
 
@@ -1631,22 +1874,35 @@ int main(int argc, char **argv_orig, char **envp) {
 
   }
 
+  if (afl->cycle_schedules) {
+
+    afl->top_rated_candidates = ck_alloc(map_size * sizeof(u32 *));
+
+  }
+
+  if (afl->san_binary_length) {
+
+    if (afl->san_abstraction == UNIQUE_TRACE) {
+
+      afl->n_fuzz_dup = ck_alloc(N_FUZZ_SIZE_BITMAP * sizeof(u8));
+
+    }
+
+    if (afl->san_abstraction == SIMPLIFY_TRACE) {
+
+      afl->simplified_n_fuzz = ck_alloc(N_FUZZ_SIZE_BITMAP * sizeof(u8));
+
+    }
+
+  }
+
   if (get_afl_env("AFL_NO_FORKSRV")) { afl->no_forkserver = 1; }
   if (get_afl_env("AFL_NO_CPU_RED")) { afl->no_cpu_meter_red = 1; }
   if (get_afl_env("AFL_NO_ARITH")) { afl->no_arith = 1; }
   if (get_afl_env("AFL_SHUFFLE_QUEUE")) { afl->shuffle_queue = 1; }
   if (get_afl_env("AFL_EXPAND_HAVOC_NOW")) { afl->expand_havoc = 1; }
 
-  if (afl->afl_env.afl_autoresume) {
-
-    afl->autoresume = 1;
-    if (afl->in_place_resume) {
-
-      SAYF("AFL_AUTORESUME has no effect for '-i -'");
-
-    }
-
-  }
+  if (afl->afl_env.afl_autoresume) { afl->autoresume = 1; }
 
   if (afl->afl_env.afl_hang_tmout) {
 
@@ -1785,6 +2041,18 @@ int main(int argc, char **argv_orig, char **envp) {
 
   OKF("Generating fuzz data with a length of min=%u max=%u", afl->min_length,
       afl->max_length);
+
+  if (afl->afl_env.afl_frameshift_disabled) {
+
+    OKF("FrameShift status: disabled");
+
+  } else {
+
+    OKF("FrameShift status: enabled (%.0f%% overhead configured)",
+        afl->afl_env.afl_frameshift_max_overhead * 100);
+
+  }
+
   u32 min_alloc = MAX(64U, afl->min_length);
   afl_realloc(AFL_BUF_PARAM(in_scratch), min_alloc);
   afl_realloc(AFL_BUF_PARAM(in), min_alloc);
@@ -1792,8 +2060,14 @@ int main(int argc, char **argv_orig, char **envp) {
   afl_realloc(AFL_BUF_PARAM(out), min_alloc);
   afl_realloc(AFL_BUF_PARAM(eff), min_alloc);
   afl_realloc(AFL_BUF_PARAM(ex), min_alloc);
+  if (afl->fsrv.use_ijon) {
+
+    afl_realloc((void **)&afl->ijon_input_data, min_alloc);
+
+  }
 
   afl->fsrv.use_fauxsrv = afl->non_instrumented_mode == 1 || afl->no_forkserver;
+  afl->fsrv.max_length = afl->max_length;
 
   #ifdef __linux__
   if (!afl->fsrv.nyx_mode) {
@@ -1847,6 +2121,15 @@ int main(int argc, char **argv_orig, char **envp) {
 
           OKF("Using Frida Address Sanitizer Mode");
 
+          if (afl->fsrv.mem_limit) {
+
+            WARNF(
+                "in the Frida Address Sanitizer Mode we disable all memory "
+                "limits");
+            afl->fsrv.mem_limit = 0;
+
+          }
+
           fasan_check_afl_preload(afl_preload);
 
           setenv("ASAN_OPTIONS", "detect_leaks=false", 1);
@@ -1860,7 +2143,9 @@ int main(int argc, char **argv_orig, char **envp) {
         ck_free(frida_binary);
 
         setenv("LD_PRELOAD", frida_afl_preload, 1);
+  #ifdef __APPLE__
         setenv("DYLD_INSERT_LIBRARIES", frida_afl_preload, 1);
+  #endif
 
       }
 
@@ -1869,7 +2154,9 @@ int main(int argc, char **argv_orig, char **envp) {
       /* CoreSight mode uses the default behavior. */
 
       setenv("LD_PRELOAD", getenv("AFL_PRELOAD"), 1);
+  #ifdef __APPLE__
       setenv("DYLD_INSERT_LIBRARIES", getenv("AFL_PRELOAD"), 1);
+  #endif
 
     }
 
@@ -1887,7 +2174,9 @@ int main(int argc, char **argv_orig, char **envp) {
       u8 *frida_binary = find_afl_binary(argv[0], "afl-frida-trace.so");
       OKF("Injecting %s ...", frida_binary);
       setenv("LD_PRELOAD", frida_binary, 1);
+  #ifdef __APPLE__
       setenv("DYLD_INSERT_LIBRARIES", frida_binary, 1);
+  #endif
       ck_free(frida_binary);
 
     }
@@ -2046,6 +2335,31 @@ int main(int argc, char **argv_orig, char **envp) {
 
   }
 
+  if (afl->custom_mutators_count && afl->afl_env.afl_custom_mutator_late_send) {
+
+    u32 count_send = 0;
+    LIST_FOREACH(&afl->custom_mutator_list, struct custom_mutator, {
+
+      if (el->afl_custom_fuzz_send) {
+
+        if (count_send) {
+
+          FATAL(
+              "You can only have one custom send() function if you are using "
+              "AFL_CUSTOM_MUTATOR_LATE_SEND!");
+
+        }
+
+        afl->fsrv.late_send = el->afl_custom_fuzz_send;
+        afl->fsrv.custom_data_ptr = el->data;
+        count_send = 1;
+
+      }
+
+    });
+
+  }
+
   if (afl->limit_time_sig > 0 && afl->custom_mutators_count) {
 
     if (afl->custom_only) {
@@ -2069,20 +2383,161 @@ int main(int argc, char **argv_orig, char **envp) {
 
   }
 
-  write_setup_file(afl, argc, argv);
+  /* Simply code if AFL_TMPDIR is used or not */
+  if (!afl->afl_env.afl_tmpdir) {
+
+    afl->tmp_dir = afl->out_dir;
+
+  } else {
+
+    afl->tmp_dir = afl->afl_env.afl_tmpdir;
+
+  }
 
   setup_cmdline_file(afl, argv + optind);
 
+  // Let's check SAND sanitizers binaries a bit earlier
+  // so that we won't overwrite target_path.
+  // Lazymio: why does cmplog fsrv even work?!
+  for (u8 i = 0; i < afl->san_binary_length; i++) {
+
+    check_binary(afl, afl->san_binary[i]);
+
+  }
+
+  check_binary(afl, argv[optind]);
+
+  u64 prev_target_hash = 0;
+  s32 fast_resume = 0;
+  u8  is_ijon_fastresume = 0;
+  #ifdef HAVE_ZLIB
+  gzFile fr_fd = NULL;
+  #else
+  s32 fr_fd = -1;
+  #endif
+
+  if (afl->in_place_resume && !afl->afl_env.afl_no_fastresume &&
+      !afl->afl_env.afl_force_fastresume) {
+
+    u8 fn[PATH_MAX], buf[32];
+    snprintf(fn, PATH_MAX, "%s/target_hash", afl->out_dir);
+    s32 fd = open(fn, O_RDONLY);
+    if (fd >= 0) {
+
+      if (read(fd, buf, 32) >= 16) {
+
+        sscanf(buf, "%p", (void **)&prev_target_hash);
+
+      }
+
+      close(fd);
+
+    }
+
+  }
+
+  write_setup_file(afl, argc, argv);
+
+  if (afl->in_place_resume && !afl->afl_env.afl_no_fastresume) {
+
+    u64 target_hash = 0;
+
+    if (!afl->afl_env.afl_force_fastresume) {
+
+  #ifdef __linux__
+      if (afl->fsrv.nyx_mode) {
+
+        nyx_load_target_hash(&afl->fsrv);
+        target_hash = afl->fsrv.nyx_target_hash64;
+
+      } else {
+
+        target_hash = get_binary_hash(afl->fsrv.target_path);
+
+      }
+
+  #else
+      target_hash = get_binary_hash(afl->fsrv.target_path);
+  #endif
+
+    }
+
+    if ((!target_hash || prev_target_hash != target_hash) &&
+        !afl->afl_env.afl_force_fastresume) {
+
+      ACTF(
+          "Target binary is different, cannot perform FAST RESUME! You can set "
+          "'AFL_FORCE_FASTRESUME=1' to override this next time.");
+
+    } else {
+
+      u8 fn[PATH_MAX];
+      snprintf(fn, PATH_MAX, "%s/fastresume.bin", afl->out_dir);
+  #ifdef HAVE_ZLIB
+      if ((fr_fd = ZLIBOPEN(fn, "rb")) != NULL) {
+
+  #else
+      if (likely((fr_fd = open(fn, O_RDONLY)) >= 0)) {
+
+  #endif
+
+        u8   ver_string[8];
+        u64 *ver = (u64 *)ver_string;
+        /* Try both version calculations to handle IJON/non-IJON compatibility
+         */
+        u64 expect_ver_no_ijon = FAST_RESUME_VERSION + afl->shm.cmplog_mode +
+                                 (sizeof(struct queue_entry) << 1);
+        u64 expect_ver_with_ijon =
+            expect_ver_no_ijon + sizeof(u32) + sizeof(ijon_fastresume_state_t);
+
+        if (NZLIBREAD(fr_fd, ver_string, sizeof(ver_string)) !=
+            sizeof(ver_string)) {
+
+          WARNF("Empty fastresume.bin, ignoring, cannot perform FAST RESUME");
+
+        } else {
+
+          if (*ver != expect_ver_no_ijon && *ver != expect_ver_with_ijon) {
+
+            WARNF(
+                "Different AFL++ version or feature usage, cannot perform FAST "
+                "RESUME");
+
+          } else {
+
+            OKF("Will perform FAST RESUME");
+            fast_resume = 1;
+
+            /* Detect if this is an IJON fastresume file */
+            is_ijon_fastresume = (*ver == expect_ver_with_ijon);
+
+          }
+
+        }
+
+      } else {
+
+        ACTF("fastresume.bin not found, cannot perform FAST RESUME!");
+        /* Clear any saved IJON state since we're not doing fastresume */
+        if (unlikely(afl->fsrv.use_ijon)) { clear_saved_ijon_state(); }
+
+      }
+
+      // If the fast resume file is not valid we will be unable to start, so
+      // we remove the file but keep the file descriptor open.
+      unlink(fn);
+
+    }
+
+  }
+
   read_testcases(afl, NULL);
-  // read_foreign_testcases(afl, 1); for the moment dont do this
-  OKF("Loaded a total of %u seeds.", afl->queued_items);
 
   pivot_inputs(afl);
 
   if (!afl->timeout_given) { find_timeout(afl); }  // only for resumes!
 
-  if ((afl->tmp_dir = afl->afl_env.afl_tmpdir) != NULL &&
-      !afl->in_place_resume) {
+  if (afl->afl_env.afl_tmpdir && !afl->in_place_resume) {
 
     char tmpfile[PATH_MAX];
 
@@ -2107,20 +2562,22 @@ int main(int argc, char **argv_orig, char **envp) {
 
     }
 
-  } else {
-
-    afl->tmp_dir = afl->out_dir;
-
   }
+
+  // read_foreign_testcases(afl, 1); for the moment dont do this
+  OKF("Loaded a total of %u seeds.", afl->queued_items);
 
   /* If we don't have a file name chosen yet, use a safe default. */
 
   if (!afl->fsrv.out_file) {
 
+    char *placeholder = (char *)get_afl_env("AFL_INPUT_PLACEHOLDER");
+    if (!placeholder || !*placeholder) placeholder = (char *)"@@";
+
     u32 j = optind + 1;
     while (argv[j]) {
 
-      u8 *aa_loc = strstr(argv[j], "@@");
+      char *aa_loc = strstr(argv[j], placeholder);
 
       if (aa_loc && !afl->fsrv.out_file) {
 
@@ -2154,14 +2611,8 @@ int main(int argc, char **argv_orig, char **envp) {
 
   if (afl->cmplog_binary) {
 
-    if (afl->unicorn_mode) {
-
-      FATAL("CmpLog and Unicorn mode are not compatible at the moment, sorry");
-
-    }
-
     if (!afl->fsrv.qemu_mode && !afl->fsrv.frida_mode && !afl->fsrv.cs_mode &&
-        !afl->non_instrumented_mode) {
+        !afl->non_instrumented_mode && !afl->unicorn_mode) {
 
       check_binary(afl, afl->cmplog_binary);
 
@@ -2169,20 +2620,19 @@ int main(int argc, char **argv_orig, char **envp) {
 
   }
 
-  check_binary(afl, argv[optind]);
-
   #ifdef AFL_PERSISTENT_RECORD
   if (unlikely(afl->fsrv.persistent_record)) {
 
-    if (!getenv(PERSIST_ENV_VAR)) {
+    if (!getenv(PERSIST_ENV_VAR) && !getenv("AFL_FRIDA_PERSISTENT_ADDR") &&
+        !getenv("AFL_QEMU_PERSISTENT_ADDR")) {
 
       FATAL(
-          "Target binary is not compiled in persistent mode, "
+          "Target binary is not compiled/run in persistent mode, "
           "AFL_PERSISTENT_RECORD makes no sense.");
 
     }
 
-    afl->fsrv.persistent_record_dir = alloc_printf("%s/crashes", afl->out_dir);
+    afl->fsrv.persistent_record_dir = alloc_printf("%s", afl->out_dir);
 
   }
 
@@ -2217,41 +2667,33 @@ int main(int argc, char **argv_orig, char **envp) {
 
   }
 
-  if (afl->non_instrumented_mode || afl->fsrv.qemu_mode ||
-      afl->fsrv.frida_mode || afl->fsrv.cs_mode || afl->unicorn_mode) {
+  if (afl->non_instrumented_mode || afl->fsrv.frida_mode || afl->fsrv.cs_mode ||
+      afl->unicorn_mode) {
 
-    u32 old_map_size = map_size;
     map_size = afl->fsrv.real_map_size = afl->fsrv.map_size = MAP_SIZE;
-    afl->virgin_bits = ck_realloc(afl->virgin_bits, map_size);
-    afl->virgin_tmout = ck_realloc(afl->virgin_tmout, map_size);
-    afl->virgin_crash = ck_realloc(afl->virgin_crash, map_size);
-    afl->var_bytes = ck_realloc(afl->var_bytes, map_size);
-    afl->top_rated = ck_realloc(afl->top_rated, map_size * sizeof(void *));
-    afl->clean_trace = ck_realloc(afl->clean_trace, map_size);
-    afl->clean_trace_custom = ck_realloc(afl->clean_trace_custom, map_size);
-    afl->first_trace = ck_realloc(afl->first_trace, map_size);
-    afl->map_tmp_buf = ck_realloc(afl->map_tmp_buf, map_size);
-
-    if (old_map_size < map_size) {
-
-      memset(afl->var_bytes + old_map_size, 0, map_size - old_map_size);
-      memset(afl->top_rated + old_map_size, 0, map_size - old_map_size);
-      memset(afl->clean_trace + old_map_size, 0, map_size - old_map_size);
-      memset(afl->clean_trace_custom + old_map_size, 0,
-             map_size - old_map_size);
-      memset(afl->first_trace + old_map_size, 0, map_size - old_map_size);
-      memset(afl->map_tmp_buf + old_map_size, 0, map_size - old_map_size);
-
-    }
+    afl_resize_map_buffers(afl, map_size, MAP_SIZE);
 
   }
 
   afl->argv = use_argv;
-  afl->fsrv.trace_bits =
-      afl_shm_init(&afl->shm, afl->fsrv.map_size, afl->non_instrumented_mode);
 
-  if (!afl->non_instrumented_mode && !afl->fsrv.qemu_mode &&
-      !afl->unicorn_mode && !afl->fsrv.frida_mode && !afl->fsrv.cs_mode &&
+  afl->fsrv.trace_bits =
+      afl_shm_init(&afl->shm, afl->fsrv.map_size, afl->non_instrumented_mode,
+                   afl->perm, afl->chown_needed ? afl->fsrv.gid : -1);
+
+  #ifdef __AFL_CODE_COVERAGE
+  // Initialize pcmap and modmap before any forkserver starts
+  if (getenv("AFL_DUMP_PC_MAP")) {
+
+    afl_pcmap_init(afl, afl->fsrv.map_size);
+    afl_modmap_init(afl);
+
+  }
+
+  #endif
+
+  if (!afl->non_instrumented_mode && !afl->unicorn_mode &&
+      !afl->fsrv.frida_mode && !afl->fsrv.cs_mode &&
       !afl->afl_env.afl_skip_bin_check) {
 
     if (map_size <= DEFAULT_SHMEM_SIZE) {
@@ -2270,44 +2712,184 @@ int main(int argc, char **argv_orig, char **envp) {
     if (map_size < new_map_size) {
 
       OKF("Re-initializing maps to %u bytes", new_map_size);
-
-      u32 old_map_size = map_size;
-      afl->virgin_bits = ck_realloc(afl->virgin_bits, new_map_size);
-      afl->virgin_tmout = ck_realloc(afl->virgin_tmout, new_map_size);
-      afl->virgin_crash = ck_realloc(afl->virgin_crash, new_map_size);
-      afl->var_bytes = ck_realloc(afl->var_bytes, new_map_size);
-      afl->top_rated =
-          ck_realloc(afl->top_rated, new_map_size * sizeof(void *));
-      afl->clean_trace = ck_realloc(afl->clean_trace, new_map_size);
-      afl->clean_trace_custom =
-          ck_realloc(afl->clean_trace_custom, new_map_size);
-      afl->first_trace = ck_realloc(afl->first_trace, new_map_size);
-      afl->map_tmp_buf = ck_realloc(afl->map_tmp_buf, new_map_size);
-
-      if (old_map_size < new_map_size) {
-
-        memset(afl->var_bytes + old_map_size, 0, new_map_size - old_map_size);
-        memset(afl->top_rated + old_map_size, 0, new_map_size - old_map_size);
-        memset(afl->clean_trace + old_map_size, 0, new_map_size - old_map_size);
-        memset(afl->clean_trace_custom + old_map_size, 0,
-               new_map_size - old_map_size);
-        memset(afl->first_trace + old_map_size, 0, new_map_size - old_map_size);
-        memset(afl->map_tmp_buf + old_map_size, 0, new_map_size - old_map_size);
-
-      }
+      afl_resize_map_buffers(afl, map_size, new_map_size);
 
       afl_fsrv_kill(&afl->fsrv);
       afl_shm_deinit(&afl->shm);
       afl->fsrv.map_size = new_map_size;
+
       afl->fsrv.trace_bits =
-          afl_shm_init(&afl->shm, new_map_size, afl->non_instrumented_mode);
+          afl_shm_init(&afl->shm, new_map_size, afl->non_instrumented_mode,
+                       afl->perm, afl->chown_needed ? afl->fsrv.gid : -1);
       setenv("AFL_NO_AUTODICT", "1", 1);  // loaded already
+
+  #ifdef __AFL_CODE_COVERAGE
+      if (getenv("AFL_DUMP_PC_MAP")) { afl_pcmap_resize(afl, new_map_size); }
+  #endif
+
       afl_fsrv_start(&afl->fsrv, afl->argv, &afl->stop_soon,
                      afl->afl_env.afl_debug_child);
 
       map_size = new_map_size;
 
     }
+
+  }
+
+  /* Set up IJON state if enabled - MOVED here to use correct map size from
+   * forkserver handshake */
+  if (unlikely(afl->fsrv.use_ijon)) {
+
+  #ifdef __linux__
+    if (afl->fsrv.nyx_mode) {
+
+      FATAL(
+          "IJON mode is not compatible with nyx mode (-X/-Y). Nyx uses full "
+          "system emulation with different memory management.");
+
+    }
+
+  #endif
+
+    if (afl->fsrv.map_size <= 4 + MAP_SIZE_IJON_BYTES + MAP_SIZE_IJON_MAP) {
+
+      FATAL("target forkserver reports too small map for IJON - BUG!");
+
+    }
+
+    // For fastresume: target already has full map allocated, use it as-is
+    // For fresh sessions: subtract IJON bytes from total map to get coverage
+    // map size
+    if (!fast_resume) {
+
+      afl->fsrv.map_size -= MAP_SIZE_IJON_BYTES;
+      afl->fsrv.real_map_size -= MAP_SIZE_IJON_BYTES;
+
+    }
+
+    OKF("IJON map: coverage bytes %u, ijon map bytes %u, ijon max size %u",
+        (u32)(afl->fsrv.map_size - MAP_SIZE_IJON_MAP), (u32)MAP_SIZE_IJON_MAP,
+        (u32)MAP_SIZE_IJON_BYTES);
+
+    /* Calculate IJON offset based on mode */
+    afl->ijon_bits = (u64 *)(afl->fsrv.trace_bits + afl->fsrv.map_size);
+
+    char *max_dir = alloc_printf("%s/ijon_max", afl->out_dir);
+    afl->ijon_state = new_ijon_min_state(max_dir);
+    ck_free(max_dir);
+
+    setenv("AFL_NO_IJON", "1", 1);
+
+    // Initialize IJON shared access for dynamic offset calculation
+    afl->ijon_shared_access = setup_dynamic_shared_access(
+        afl->fsrv.trace_bits, afl->fsrv.map_size, afl->fsrv.real_map_size);
+
+  }
+
+  san_abstraction = getenv("AFL_SAN_ABSTRACTION");
+  if (!san_abstraction || !strcmp(san_abstraction, "simplify_trace")) {
+
+    afl->san_abstraction = SIMPLIFY_TRACE;
+
+  } else if (!strcmp(san_abstraction, "coverage_increase")) {
+
+    afl->san_abstraction = COVERAGE_INCREASE;
+
+  } else if (!strcmp(san_abstraction, "unique_trace")) {
+
+    afl->san_abstraction = UNIQUE_TRACE;
+
+  } else {
+
+    WARNF("Unknown abstraction: %s, fallback to simplified trace.\n",
+          san_abstraction);
+    afl->san_abstraction = SIMPLIFY_TRACE;
+
+  }
+
+  if (!afl->san_binary_length && san_abstraction) {
+
+    WARNF(
+        "No extra sanitizer instrumented binaries are given, do you forget "
+        "-a?\n");
+
+  }
+
+  /* Maybe merge with cmplog but much cmplog code was already copy-paste
+   * style... */
+  if (afl->san_binary_length) {
+
+    for (u8 i = 0; i < afl->san_binary_length; i++) {
+
+      ACTF("Spawning SAND forkserver for %s", afl->san_binary[i]);
+      afl_fsrv_init_dup(&afl->san_fsrvs[i], &afl->fsrv);
+
+      /*
+       * We don't really collect trace bits for sanitizer instrumented binary so
+       * we just allocate some dummy memory here.
+       */
+      afl->san_fsrvs[i].trace_bits = ck_alloc(
+          afl->fsrv.map_size + 8); /* One more u64 according to afl_shm_init*/
+      afl->san_fsrvs[i].san_but_not_instrumented = 1;
+      afl->san_fsrvs[i].cs_mode = afl->fsrv.cs_mode;
+      afl->san_fsrvs[i].qemu_mode = afl->fsrv.qemu_mode;
+      afl->san_fsrvs[i].frida_mode = afl->fsrv.frida_mode;
+      afl->san_fsrvs[i].asanfuzz_binary = afl->san_binary[i];
+      afl->san_fsrvs[i].target_path = afl->san_binary[i];
+      afl->san_fsrvs[i].init_child_func = sanfuzz_exec_child;
+
+      if ((map_size <= DEFAULT_SHMEM_SIZE ||
+           afl->san_fsrvs[i].map_size < map_size) &&
+          !afl->non_instrumented_mode && !afl->fsrv.qemu_mode &&
+          !afl->fsrv.frida_mode && !afl->unicorn_mode && !afl->fsrv.cs_mode &&
+          !afl->afl_env.afl_skip_bin_check) {
+
+        afl->san_fsrvs[i].map_size = MAX(map_size, (u32)DEFAULT_SHMEM_SIZE);
+        char vbuf[16];
+        snprintf(vbuf, sizeof(vbuf), "%u", afl->san_fsrvs[i].map_size);
+        setenv("AFL_MAP_SIZE", vbuf, 1);
+
+      }
+
+      u32 new_map_size =
+          afl_fsrv_get_mapsize(&afl->san_fsrvs[i], afl->argv, &afl->stop_soon,
+                               afl->afl_env.afl_debug_child);
+
+      // only reinitialize when it needs to be larger
+      if (map_size < new_map_size) {
+
+        OKF("Re-initializing maps to %u bytes due to SAN instrumented binary",
+            new_map_size);
+        afl_resize_map_buffers(afl, map_size, new_map_size);
+
+        afl_fsrv_kill(&afl->fsrv);
+        afl_fsrv_kill(&afl->san_fsrvs[i]);
+        afl_shm_deinit(&afl->shm);
+
+        afl->san_fsrvs[i].map_size = new_map_size;  // non-cmplog stays the same
+        map_size = new_map_size;
+
+        setenv("AFL_NO_AUTODICT", "1", 1);  // loaded already
+        afl->fsrv.trace_bits =
+            afl_shm_init(&afl->shm, new_map_size, afl->non_instrumented_mode,
+                         afl->perm, afl->chown_needed ? afl->fsrv.gid : -1);
+        ck_free(afl->san_fsrvs[i].trace_bits);
+        afl->san_fsrvs[i].trace_bits = ck_alloc(afl->fsrv.map_size + 8);
+        afl->san_fsrvs[i].map_size = afl->fsrv.map_size;
+        afl_fsrv_start(&afl->fsrv, afl->argv, &afl->stop_soon,
+                       afl->afl_env.afl_debug_child);
+        afl_fsrv_start(&afl->san_fsrvs[i], afl->argv, &afl->stop_soon,
+                       afl->afl_env.afl_debug_child);
+
+      }
+
+      OKF("SAND forkserver for %s successfully started", afl->san_binary[i]);
+
+    }
+
+    OKF("All forkservers for extra sanitizers instrumented binaries are up and "
+        "we have abstraction = %d",
+        afl->san_abstraction);
 
   }
 
@@ -2319,6 +2901,7 @@ int main(int argc, char **argv_orig, char **envp) {
     afl->cmplog_fsrv.trace_bits = afl->fsrv.trace_bits;
     afl->cmplog_fsrv.cs_mode = afl->fsrv.cs_mode;
     afl->cmplog_fsrv.qemu_mode = afl->fsrv.qemu_mode;
+    afl->cmplog_fsrv.unicorn_mode = afl->fsrv.unicorn_mode;
     afl->cmplog_fsrv.frida_mode = afl->fsrv.frida_mode;
     afl->cmplog_fsrv.cmplog_binary = afl->cmplog_binary;
     afl->cmplog_fsrv.target_path = afl->fsrv.target_path;
@@ -2345,31 +2928,7 @@ int main(int argc, char **argv_orig, char **envp) {
     if (map_size < new_map_size) {
 
       OKF("Re-initializing maps to %u bytes due cmplog", new_map_size);
-
-      u32 old_map_size = map_size;
-      afl->virgin_bits = ck_realloc(afl->virgin_bits, new_map_size);
-      afl->virgin_tmout = ck_realloc(afl->virgin_tmout, new_map_size);
-      afl->virgin_crash = ck_realloc(afl->virgin_crash, new_map_size);
-      afl->var_bytes = ck_realloc(afl->var_bytes, new_map_size);
-      afl->top_rated =
-          ck_realloc(afl->top_rated, new_map_size * sizeof(void *));
-      afl->clean_trace = ck_realloc(afl->clean_trace, new_map_size);
-      afl->clean_trace_custom =
-          ck_realloc(afl->clean_trace_custom, new_map_size);
-      afl->first_trace = ck_realloc(afl->first_trace, new_map_size);
-      afl->map_tmp_buf = ck_realloc(afl->map_tmp_buf, new_map_size);
-
-      if (old_map_size < new_map_size) {
-
-        memset(afl->var_bytes + old_map_size, 0, new_map_size - old_map_size);
-        memset(afl->top_rated + old_map_size, 0, new_map_size - old_map_size);
-        memset(afl->clean_trace + old_map_size, 0, new_map_size - old_map_size);
-        memset(afl->clean_trace_custom + old_map_size, 0,
-               new_map_size - old_map_size);
-        memset(afl->first_trace + old_map_size, 0, new_map_size - old_map_size);
-        memset(afl->map_tmp_buf + old_map_size, 0, new_map_size - old_map_size);
-
-      }
+      afl_resize_map_buffers(afl, map_size, new_map_size);
 
       afl_fsrv_kill(&afl->fsrv);
       afl_fsrv_kill(&afl->cmplog_fsrv);
@@ -2380,8 +2939,14 @@ int main(int argc, char **argv_orig, char **envp) {
 
       setenv("AFL_NO_AUTODICT", "1", 1);  // loaded already
       afl->fsrv.trace_bits =
-          afl_shm_init(&afl->shm, new_map_size, afl->non_instrumented_mode);
+          afl_shm_init(&afl->shm, new_map_size, afl->non_instrumented_mode,
+                       afl->perm, afl->chown_needed ? afl->fsrv.gid : -1);
       afl->cmplog_fsrv.trace_bits = afl->fsrv.trace_bits;
+
+  #ifdef __AFL_CODE_COVERAGE
+      if (getenv("AFL_DUMP_PC_MAP")) { afl_pcmap_resize(afl, new_map_size); }
+  #endif
+
       afl_fsrv_start(&afl->fsrv, afl->argv, &afl->stop_soon,
                      afl->afl_env.afl_debug_child);
       afl_fsrv_start(&afl->cmplog_fsrv, afl->argv, &afl->stop_soon,
@@ -2389,7 +2954,7 @@ int main(int argc, char **argv_orig, char **envp) {
 
     }
 
-    OKF("Cmplog forkserver successfully started");
+    OKF("CMPLOG forkserver successfully started");
 
   }
 
@@ -2408,6 +2973,7 @@ int main(int argc, char **argv_orig, char **envp) {
   if (afl->fsrv.out_file && afl->fsrv.use_shmem_fuzz) {
 
     unlink(afl->fsrv.out_file);
+    if (afl->fsrv.out_file) { ck_free(afl->fsrv.out_file); }
     afl->fsrv.out_file = NULL;
     afl->fsrv.use_stdin = 0;
     close(afl->fsrv.out_fd);
@@ -2427,29 +2993,270 @@ int main(int argc, char **argv_orig, char **envp) {
   dedup_extras(afl);
   if (afl->extras_cnt) { OKF("Loaded a total of %u extras.", afl->extras_cnt); }
 
-  // after we have the correct bitmap size we can read the bitmap -B option
-  // and set the virgin maps
-  if (afl->in_bitmap) {
+  if (unlikely(fast_resume)) {
 
-    read_bitmap(afl->in_bitmap, afl->virgin_bits, afl->fsrv.map_size);
+    u64 resume_start = get_cur_time_us();
+    // if we get here then we should abort on errors
+
+    u32 stored_map_size;
+
+    if (unlikely(is_ijon_fastresume)) {
+
+      // IJON fastresume: Read the stored map size from the fastresume file
+      ZLIBREAD(fr_fd, &stored_map_size, sizeof(stored_map_size),
+               "stored_map_size");
+      ZLIBREAD(fr_fd, afl->virgin_bits, stored_map_size, "virgin_bits");
+      ZLIBREAD(fr_fd, afl->virgin_tmout, stored_map_size, "virgin_tmout");
+      ZLIBREAD(fr_fd, afl->virgin_crash, stored_map_size, "virgin_crash");
+      ZLIBREAD(fr_fd, afl->var_bytes, stored_map_size, "var_bytes");
+
+      // Load IJON state from fastresume file
+      ijon_fastresume_state_t saved_ijon_state;
+
+      // Initialize with clean state
+      memset(&saved_ijon_state, 0, sizeof(saved_ijon_state));
+
+      ZLIBREAD(fr_fd, &saved_ijon_state, sizeof(ijon_fastresume_state_t),
+               "ijon_state");
+
+      if (saved_ijon_state.is_initialized) {
+
+        // IJON will be enabled after forkserver handshake confirms capability
+
+        // Restore IJON state for consistent offset calculation
+        save_ijon_state_for_fastresume(
+            saved_ijon_state.ijon_offset, saved_ijon_state.map_size,
+            saved_ijon_state.real_map_size, saved_ijon_state.target_map_size);
+
+        // Update afl->ijon_bits to use the saved offset
+        afl->ijon_bits =
+            (u64 *)(afl->fsrv.trace_bits + saved_ijon_state.ijon_offset);
+
+      }
+
+    } else {
+
+      /* Normal fuzzing: use current map_size directly */
+      stored_map_size = afl->fsrv.map_size;
+      ZLIBREAD(fr_fd, afl->virgin_bits, stored_map_size, "virgin_bits");
+      ZLIBREAD(fr_fd, afl->virgin_tmout, stored_map_size, "virgin_tmout");
+      ZLIBREAD(fr_fd, afl->virgin_crash, stored_map_size, "virgin_crash");
+      ZLIBREAD(fr_fd, afl->var_bytes, stored_map_size, "var_bytes");
+
+    }
+
+    u8  res[1] = {0};
+    u8 *o_start = (u8 *)&(afl->queue_buf[0]->colorized);
+    u8 *o_end = (u8 *)&(afl->queue_buf[0]->mother);
+
+    // Use stored map size for queue reading calculations (matches what was
+    // saved)
+    u32 r, m_len;
+    u32 queue_map_size =
+        stored_map_size;  // Use the map size that was used during save
+    r = 8 + (afl->fsrv.use_ijon ? sizeof(u32) : 0) +
+        queue_map_size *
+            4;         /* +sizeof(u32) for map_size field only in IJON mode */
+    m_len = ((queue_map_size + 7) >> 3);
+
+    u32                 q_len = o_end - o_start;
+    struct queue_entry *q;
+
+    for (u32 i = 0; i < afl->queued_items; i++) {
+
+      q = afl->queue_buf[i];
+      // this is very dirty and assumes nice memory :-)
+      ZLIBREAD(fr_fd, (u8 *)&(q->colorized), q_len, "queue data");
+      ZLIBREAD(fr_fd, res, 1, "check map");
+      if (res[0]) {
+
+        q->trace_mini = ck_alloc(m_len);
+        ZLIBREAD(fr_fd, q->trace_mini, m_len, "trace_mini");
+        r += q_len + m_len + 1;
+
+      } else {
+
+        r += q_len + 1;
+
+      }
+
+      afl->total_bitmap_size += q->bitmap_size;
+      ++afl->total_bitmap_entries;
+      update_bitmap_score(afl, q, false);
+
+      if (q->was_fuzzed) { --afl->pending_not_fuzzed; }
+
+      if (q->disabled) {
+
+        if (!q->was_fuzzed) { --afl->pending_not_fuzzed; }
+        --afl->active_items;
+
+      }
+
+      if (q->var_behavior) { ++afl->queued_variable; }
+      if (q->favored) {
+
+        ++afl->queued_favored;
+        if (!q->was_fuzzed) { ++afl->pending_favored; }
+
+      }
+
+    }
+
+    u8  buf[4];
+    int trailing_bytes = NZLIBREAD(fr_fd, buf, 3);
+    if (trailing_bytes > 0) {
+
+      // Check if trailing bytes are just ZLIB padding (all zeros) - only for
+      // IJON mode
+      if (is_ijon_fastresume) {
+
+        u8 all_zeros = 1;
+        for (int i = 0; i < trailing_bytes; i++) {
+
+          if (buf[i] != 0) {
+
+            all_zeros = 0;
+            break;
+
+          }
+
+        }
+
+        if (!all_zeros || trailing_bytes > 4) {
+
+          if (afl->afl_env.afl_force_fastresume) {
+
+            FATAL(
+                "cannot force loading fastresume.bin due different coverage "
+                "map sizes");
+
+          } else {
+
+            FATAL("invalid trailing data in fastresume.bin");
+
+          }
+
+        }
+
+      } else {
+
+        if (afl->afl_env.afl_force_fastresume) {
+
+          FATAL(
+              "cannot force loading fastresume.bin due different coverage map "
+              "sizes");
+
+        } else {
+
+          // Non-IJON mode - strict check, no tolerance for trailing data
+          FATAL("invalid trailing data in fastresume.bin");
+
+        }
+
+      }
+
+    }
+
+    OKF("Successfully loaded fastresume.bin (%u bytes)!", r);
+    ZLIBCLOSE(fr_fd);
+    afl->reinit_table = 1;
+    update_calibration_time(afl, &resume_start);
+
+    if (afl->fsrv.cmplog_binary &&
+        afl->fsrv.init_child_func != cmplog_exec_child) {
+
+      FATAL("BUG in afl-fuzz detected. Cmplog mode not set correctly.");
+
+    }
+
+    // For IJON fastresume: temporarily unset AFL_NO_IJON so target can allocate
+    // IJON map
+    u8 need_restore_no_ijon = 0;
+    if (has_saved_ijon_state()) {
+
+      if (getenv("AFL_NO_IJON")) {
+
+        unsetenv("AFL_NO_IJON");
+        need_restore_no_ijon = 1;
+
+      }
+
+    }
+
+    // Kill the forkserver that might have been started by
+    // afl_fsrv_get_mapsize() earlier, so we don't leak an orphaned forkserver
+    // process and its pipe fds.
+    afl_fsrv_kill(&afl->fsrv);
+
+    afl_fsrv_start(&afl->fsrv, afl->argv, &afl->stop_soon,
+                   afl->afl_env.afl_debug_child);
+
+    // Restore AFL_NO_IJON for subsequent processes (cmplog/asan)
+    if (need_restore_no_ijon) { setenv("AFL_NO_IJON", "1", 1); }
+
+    // Enable IJON after forkserver handshake (for IJON fastresume)
+    if (has_saved_ijon_state()) {
+
+      ijon_fastresume_state_t *restored_state = get_saved_ijon_state();
+      if (restored_state && restored_state->is_initialized) {
+
+        // Enable IJON now that forkserver handshake is complete
+        afl->fsrv.use_ijon = 1;
+
+        // Don't override the new forkserver map_size, just update ijon_bits
+        // pointer Use the saved offset to maintain consistency
+        afl->ijon_bits =
+            (u64 *)(afl->fsrv.trace_bits + restored_state->ijon_offset);
+
+        // Initialize IJON shared access with saved offset for fastresume
+        afl->ijon_shared_access = (dynamic_shared_access_t *)ck_alloc(
+            sizeof(dynamic_shared_access_t));
+        afl->ijon_shared_access->ijon_offset = restored_state->ijon_offset;
+        afl->ijon_shared_access->ijon_max_area =
+            (u64 *)(afl->fsrv.trace_bits + restored_state->ijon_offset);
+
+      }
+
+    }
+
+    if (afl->fsrv.support_shmem_fuzz && !afl->fsrv.use_shmem_fuzz) {
+
+      afl_shm_deinit(afl->shm_fuzz);
+      ck_free(afl->shm_fuzz);
+      afl->shm_fuzz = NULL;
+      afl->fsrv.support_shmem_fuzz = 0;
+      afl->fsrv.shmem_fuzz = NULL;
+
+    }
 
   } else {
 
-    memset(afl->virgin_bits, 255, map_size);
+    // after we have the correct bitmap size we can read the bitmap -B option
+    // and set the virgin maps
+    if (afl->in_bitmap) {
 
-  }
+      read_bitmap(afl->in_bitmap, afl->virgin_bits, afl->fsrv.map_size);
 
-  memset(afl->virgin_tmout, 255, map_size);
-  memset(afl->virgin_crash, 255, map_size);
+    } else {
 
-  if (likely(!afl->afl_env.afl_no_startup_calibration)) {
+      memset(afl->virgin_bits, 255, map_size);
 
-    perform_dry_run(afl);
+    }
 
-  } else {
+    memset(afl->virgin_tmout, 255, map_size);
+    memset(afl->virgin_crash, 255, map_size);
 
-    ACTF("skipping initial seed calibration due option override!");
-    usleep(1000);
+    if (likely(!afl->afl_env.afl_no_startup_calibration)) {
+
+      perform_dry_run(afl);
+
+    } else {
+
+      ACTF("Skipping initial seed calibration due option override!");
+      usleep(1000);
+
+    }
 
   }
 
@@ -2461,6 +3268,14 @@ int main(int argc, char **argv_orig, char **envp) {
 
   }
 
+  if (afl->afl_env.afl_sha1_filenames) {
+
+    WARNF(
+        "Using AFL_SHA1_FILENAMES disables any syncing to other AFL "
+        "instances!");
+
+  }
+
   cull_queue(afl);
 
   // ensure we have at least one seed that is not disabled.
@@ -2468,7 +3283,7 @@ int main(int argc, char **argv_orig, char **envp) {
   for (entry = 0; entry < afl->queued_items; ++entry)
     if (!afl->queue_buf[entry]->disabled) { ++valid_seeds; }
 
-  if (!afl->pending_not_fuzzed || !valid_seeds) {
+  if (!valid_seeds) {
 
     FATAL("We need at least one valid input seed that does not crash!");
 
@@ -2489,8 +3304,15 @@ int main(int argc, char **argv_orig, char **envp) {
 
       for (entry = 0; entry < afl->queued_items; ++entry)
         if (!afl->queue_buf[entry]->disabled)
-          if (afl->queue_buf[entry]->exec_us > max_ms)
-            max_ms = afl->queue_buf[entry]->exec_us;
+          if ((afl->queue_buf[entry]->exec_us / 1000) > max_ms)
+            max_ms = afl->queue_buf[entry]->exec_us / 1000;
+
+      // Add 20% as a safety margin, capped to exec_tmout given in -t option
+      max_ms *= 1.2;
+      if (max_ms > afl->fsrv.exec_tmout) max_ms = afl->fsrv.exec_tmout;
+
+      // Ensure that there is a sensible timeout even for very fast binaries
+      if (max_ms < 5) max_ms = 5;
 
       afl->fsrv.exec_tmout = max_ms;
       afl->timeout_given = 1;
@@ -2500,6 +3322,8 @@ int main(int argc, char **argv_orig, char **envp) {
   }
 
   show_init_stats(afl);
+
+  if (!getenv("AFL_NO_UI") && !afl->not_on_tty) { make_space_for_stats(); }
 
   if (unlikely(afl->old_seed_selection)) seek_to = find_start_position(afl);
 
@@ -2516,6 +3340,8 @@ int main(int argc, char **argv_orig, char **envp) {
 
   if (afl->stop_soon) { goto stop_fuzzing; }
 
+  if (!afl->in_place_resume && afl->sync_dir) { check_sync_fuzzers(afl); }
+
   /* Woop woop woop */
 
   if (!afl->not_on_tty) {
@@ -2526,11 +3352,9 @@ int main(int argc, char **argv_orig, char **envp) {
   }
 
   // (void)nice(-20);  // does not improve the speed
-  // real start time, we reset, so this works correctly with -V
-  afl->start_time = get_cur_time();
 
   #ifdef INTROSPECTION
-  u32 prev_saved_crashes = 0, prev_saved_tmouts = 0;
+  u32 prev_saved_crashes = 0, prev_saved_tmouts = 0, stat_prev_queued_items = 0;
   #endif
   u32 prev_queued_items = 0, runs_in_current_cycle = (u32)-1;
   u8  skipped_fuzz;
@@ -2548,6 +3372,10 @@ int main(int argc, char **argv_orig, char **envp) {
   OKF("Writing mutation introspection to '%s'", ifn);
   #endif
 
+  // real start time, we reset, so this works correctly with -V
+  afl->start_time = get_cur_time();
+  u8 very_first_run = 1;
+
   while (likely(!afl->stop_soon)) {
 
     cull_queue(afl);
@@ -2560,17 +3388,25 @@ int main(int argc, char **argv_orig, char **envp) {
                     (!afl->queue_cycle && afl->afl_env.afl_import_first)) &&
                    afl->sync_id)) {
 
-        if (!afl->queue_cycle && afl->afl_env.afl_import_first) {
+        if (unlikely(very_first_run && afl->afl_env.afl_import_first)) {
 
           OKF("Syncing queues from other fuzzer instances first ...");
+          very_first_run = 0;
 
         }
 
-        sync_fuzzers(afl);
+        /* sync only based on sync_time, not sync_interval_cnt */
+        maybe_sync_fuzzers(afl, get_cur_time(), NULL);
 
       }
 
       ++afl->queue_cycle;
+      if (afl->afl_env.afl_no_ui) {
+
+        ACTF("Entering queue cycle %llu\n", afl->queue_cycle);
+
+      }
+
       runs_in_current_cycle = (u32)-1;
       afl->cur_skipped_items = 0;
 
@@ -2579,7 +3415,7 @@ int main(int argc, char **argv_orig, char **envp) {
       // queue is fully cycled.
       time_t     cursec = time(NULL);
       struct tm *curdate = localtime(&cursec);
-      if (likely(!afl->afl_env.afl_pizza_mode)) {
+      if (unlikely(!afl->afl_env.afl_pizza_mode)) {
 
         if (unlikely(curdate->tm_mon == 3 && curdate->tm_mday == 1)) {
 
@@ -2624,13 +3460,6 @@ int main(int argc, char **argv_orig, char **envp) {
 
       }
 
-      if (unlikely(afl->not_on_tty)) {
-
-        ACTF("Entering queue cycle %llu.", afl->queue_cycle);
-        fflush(stdout);
-
-      }
-
       /* If we had a full queue cycle with no new finds, try
          recombination strategies next. */
 
@@ -2639,66 +3468,55 @@ int main(int argc, char **argv_orig, char **envp) {
                       3600 */
                    )) {
 
-        if (afl->use_splicing) {
+        ++afl->cycles_wo_finds;
 
-          ++afl->cycles_wo_finds;
+        if (unlikely(afl->shm.cmplog_mode &&
+                     afl->cmplog_max_filesize < MAX_FILE)) {
 
-          if (unlikely(afl->shm.cmplog_mode &&
-                       afl->cmplog_max_filesize < MAX_FILE)) {
+          afl->cmplog_max_filesize <<= 4;
 
-            afl->cmplog_max_filesize <<= 4;
+        }
 
-          }
+        switch (afl->expand_havoc) {
 
-          switch (afl->expand_havoc) {
+          case 0:
+            // do nothing the first time
+            afl->expand_havoc = 1;
+            break;
+          case 1:
+            // add MOpt mutator
+            /*
+            if (afl->limit_time_sig == 0 && !afl->custom_only &&
+                !afl->python_only) {
 
-            case 0:
-              // this adds extra splicing mutation options to havoc mode
-              afl->expand_havoc = 1;
-              break;
-            case 1:
-              // add MOpt mutator
-              /*
-              if (afl->limit_time_sig == 0 && !afl->custom_only &&
-                  !afl->python_only) {
+              afl->limit_time_sig = -1;
+              afl->limit_time_puppet = 0;
 
-                afl->limit_time_sig = -1;
-                afl->limit_time_puppet = 0;
+            }
 
-              }
-
-              */
-              afl->expand_havoc = 2;
-              if (afl->cmplog_lvl && afl->cmplog_lvl < 2) afl->cmplog_lvl = 2;
-              break;
-            case 2:
-              // increase havoc mutations per fuzz attempt
-              afl->havoc_stack_pow2++;
-              afl->expand_havoc = 3;
-              break;
-            case 3:
-              // further increase havoc mutations per fuzz attempt
-              afl->havoc_stack_pow2++;
-              afl->expand_havoc = 4;
-              break;
-            case 4:
-              afl->expand_havoc = 5;
-              // if (afl->cmplog_lvl && afl->cmplog_lvl < 3) afl->cmplog_lvl =
-              // 3;
-              break;
-            case 5:
-              // nothing else currently
-              break;
-
-          }
-
-        } else {
-
-  #ifndef NO_SPLICING
-          afl->use_splicing = 1;
-  #else
-          afl->use_splicing = 0;
-  #endif
+            */
+            /* increase cmplog level to 2 if we run with level 1 */
+            if (afl->cmplog_lvl && afl->cmplog_lvl < 2) afl->cmplog_lvl = 2;
+            afl->expand_havoc = 2;
+            break;
+          case 2:
+            // increase havoc mutations per fuzz attempt
+            afl->havoc_stack_pow2++;
+            afl->expand_havoc = 3;
+            break;
+          case 3:
+            // further increase havoc mutations per fuzz attempt
+            afl->havoc_stack_pow2++;
+            afl->expand_havoc = 4;
+            break;
+          case 4:
+            // if (afl->cmplog_lvl && afl->cmplog_lvl < 3) afl->cmplog_lvl =
+            // 3;
+            afl->expand_havoc = 5;
+            break;
+          case 5:
+            // nothing else currently
+            break;
 
         }
 
@@ -2764,15 +3582,7 @@ int main(int argc, char **argv_orig, char **envp) {
         }
 
         // we must recalculate the scores of all queue entries
-        for (u32 i = 0; i < afl->queued_items; i++) {
-
-          if (likely(!afl->queue_buf[i]->disabled)) {
-
-            update_bitmap_score(afl, afl->queue_buf[i]);
-
-          }
-
-        }
+        recalculate_all_scores(afl);
 
       }
 
@@ -2845,10 +3655,11 @@ int main(int argc, char **argv_orig, char **envp) {
 
       } else {
 
-        if (unlikely(afl->queued_items > prev_queued_items)) {
+        if (unlikely(afl->queued_items > stat_prev_queued_items)) {
 
-          afl->queue_cur->stats_finds += afl->queued_items - prev_queued_items;
-          prev_queued_items = afl->queued_items;
+          afl->queue_cur->stats_finds +=
+              afl->queued_items - stat_prev_queued_items;
+          stat_prev_queued_items = afl->queued_items;
 
         }
 
@@ -2916,36 +3727,7 @@ int main(int argc, char **argv_orig, char **envp) {
 
     if (likely(!afl->stop_soon && afl->sync_id)) {
 
-      if (likely(afl->skip_deterministic)) {
-
-        if (unlikely(afl->is_main_node)) {
-
-          if (unlikely(cur_time >
-                       (afl->sync_time >> 1) + afl->last_sync_time)) {
-
-            if (!(sync_interval_cnt++ % (SYNC_INTERVAL / 3))) {
-
-              sync_fuzzers(afl);
-
-            }
-
-          }
-
-        } else {
-
-          if (unlikely(cur_time > afl->sync_time + afl->last_sync_time)) {
-
-            if (!(sync_interval_cnt++ % SYNC_INTERVAL)) { sync_fuzzers(afl); }
-
-          }
-
-        }
-
-      } else {
-
-        sync_fuzzers(afl);
-
-      }
+      maybe_sync_fuzzers(afl, cur_time, &sync_interval_cnt);
 
     }
 
@@ -2958,6 +3740,35 @@ stop_fuzzing:
   show_stats(afl);           // print the screen one last time
   write_bitmap(afl);
   save_auto(afl);
+
+  #ifdef __AFL_CODE_COVERAGE
+  if (afl->fsrv.persistent_trace_bits) {
+
+    char cfn[4096];
+    snprintf(cfn, sizeof(cfn), "%s/covmap.dump", afl->out_dir);
+
+    FILE *cov_fd;
+    if ((cov_fd = fopen(cfn, "w")) == NULL) {
+
+      PFATAL("could not create '%s'", cfn);
+
+    }
+
+    // Write the real map size, as the map size must exactly match the pointer
+    // map in length.
+    fwrite(afl->fsrv.persistent_trace_bits, 1, afl->fsrv.real_map_size, cov_fd);
+    fclose(cov_fd);
+
+  }
+
+  if (getenv("AFL_DUMP_PC_MAP")) {
+
+    afl_dump_pc_map(afl);
+    afl_dump_module_map(afl);
+
+  }
+
+  #endif
 
   if (afl->pizza_is_served) {
 
@@ -3042,6 +3853,129 @@ stop_fuzzing:
   fclose(afl->fsrv.det_plot_file);
   #endif
 
+  if (!afl->afl_env.afl_no_fastresume) {
+
+    /* create fastresume.bin */
+    u8 fr[PATH_MAX];
+    snprintf(fr, PATH_MAX, "%s/fastresume.bin", afl->out_dir);
+    ACTF("Writing %s ...", fr);
+  #ifdef HAVE_ZLIB
+    if ((fr_fd = ZLIBOPEN(fr, "wb9")) != NULL) {
+
+  #else
+    if ((fr_fd = open(fr, O_WRONLY | O_TRUNC | O_CREAT, afl->perm)) >= 0) {
+
+      if (afl->chown_needed) {
+
+        if (fchown(fr_fd, -1, afl->fsrv.gid) == -1) {
+
+          PFATAL("fchown() failed");
+
+        }
+
+      }
+
+  #endif
+
+      u8   ver_string[8];
+      u32  w = 0;
+      u64 *ver = (u64 *)ver_string;
+      /* Include IJON state size in version only when IJON is used */
+      *ver = FAST_RESUME_VERSION + afl->shm.cmplog_mode +
+             (sizeof(struct queue_entry) << 1) +
+             (afl->fsrv.use_ijon ? sizeof(u32) + sizeof(ijon_fastresume_state_t)
+                                 : 0);
+
+      ZLIBWRITE(fr_fd, ver_string, sizeof(ver_string), "ver_string");
+
+      /* Write the map size first so it can be read during load (IJON only) */
+      if (unlikely(afl->fsrv.use_ijon)) {
+
+        ZLIBWRITE(fr_fd, &afl->fsrv.map_size, sizeof(afl->fsrv.map_size),
+                  "map_size");
+
+      }
+
+      ZLIBWRITE(fr_fd, afl->virgin_bits, afl->fsrv.map_size, "virgin_bits");
+      ZLIBWRITE(fr_fd, afl->virgin_tmout, afl->fsrv.map_size, "virgin_tmout");
+      ZLIBWRITE(fr_fd, afl->virgin_crash, afl->fsrv.map_size, "virgin_crash");
+      ZLIBWRITE(fr_fd, afl->var_bytes, afl->fsrv.map_size, "var_bytes");
+
+      /* Save IJON state only when IJON is enabled */
+      if (unlikely(afl->fsrv.use_ijon)) {
+
+        // Force IJON state to be saved if not already saved
+        if (!has_saved_ijon_state()) {
+
+          // Calculate current IJON parameters - use same logic as fresh session
+          u32 current_ijon_offset = afl->fsrv.map_size;
+          save_ijon_state_for_fastresume(
+              current_ijon_offset, afl->fsrv.map_size, afl->fsrv.real_map_size,
+              afl->fsrv.real_map_size);
+
+        }
+
+        ijon_fastresume_state_t *ijon_state = get_saved_ijon_state();
+        if (ijon_state) {
+
+          // Only update map sizes to current values for consistency with virgin
+          // arrays
+          ijon_state->map_size = afl->fsrv.map_size;
+          ijon_state->real_map_size = afl->fsrv.real_map_size;
+          ijon_state->target_map_size = afl->fsrv.real_map_size;
+
+          ZLIBWRITE(fr_fd, ijon_state, sizeof(ijon_fastresume_state_t),
+                    "ijon_state");
+          w += sizeof(ijon_fastresume_state_t);
+
+        }
+
+      }
+
+      w += sizeof(ver_string) + (afl->fsrv.use_ijon ? sizeof(u32) : 0) +
+           afl->fsrv.map_size * 4;
+
+      u8                  on[1] = {1}, off[1] = {0};
+      u8                 *o_start = (u8 *)&(afl->queue_buf[0]->colorized);
+      u8                 *o_end = (u8 *)&(afl->queue_buf[0]->mother);
+      u32                 q_len = o_end - o_start;
+      u32                 m_len = ((afl->fsrv.map_size + 7) >> 3);
+      struct queue_entry *q;
+
+      afl->pending_not_fuzzed = afl->queued_items;
+      afl->active_items = afl->queued_items;
+
+      for (u32 i = 0; i < afl->queued_items; i++) {
+
+        q = afl->queue_buf[i];
+        ZLIBWRITE(fr_fd, (u8 *)&(q->colorized), q_len, "queue data");
+        if (!q->trace_mini) {
+
+          ZLIBWRITE(fr_fd, off, 1, "no_mini");
+          w += q_len + 1;
+
+        } else {
+
+          ZLIBWRITE(fr_fd, on, 1, "yes_mini");
+          ZLIBWRITE(fr_fd, q->trace_mini, m_len, "trace_mini");
+          w += q_len + m_len + 1;
+
+        }
+
+      }
+
+      ZLIBCLOSE(fr_fd);
+      afl->var_byte_count = count_bytes(afl, afl->var_bytes);
+      OKF("fastresume.bin successfully written with %u bytes.", w);
+
+    } else {
+
+      WARNF("Could not create fastresume.bin");
+
+    }
+
+  }
+
   destroy_queue(afl);
   destroy_extras(afl);
   destroy_custom_mutators(afl);
@@ -3056,16 +3990,36 @@ stop_fuzzing:
 
   afl_fsrv_deinit(&afl->fsrv);
 
+  for (u8 i = 0; i < afl->san_binary_length; i++) {
+
+    ck_free(afl->san_fsrvs[i].trace_bits);
+    afl_fsrv_deinit(&afl->san_fsrvs[i]);
+
+  }
+
+  if (afl->cmplog_binary) { afl_fsrv_deinit(&afl->cmplog_fsrv); }
+
   /* remove tmpfile */
-  if (afl->tmp_dir != NULL && !afl->in_place_resume && afl->fsrv.out_file) {
+  if (!afl->in_place_resume && afl->fsrv.out_file) {
 
     (void)unlink(afl->fsrv.out_file);
 
   }
 
+  ck_free(afl->n_fuzz);
+  ck_free(afl->n_fuzz_dup);
+  ck_free(afl->simplified_n_fuzz);
+  if (afl->frameshift_index_buffer) { free(afl->frameshift_index_buffer); }
+  if (afl->fs_curr_meta) {
+
+    if (afl->fs_curr_meta->relations) { free(afl->fs_curr_meta->relations); }
+    free(afl->fs_curr_meta);
+
+  }
+
   if (afl->orig_cmdline) { ck_free(afl->orig_cmdline); }
   ck_free(afl->fsrv.target_path);
-  ck_free(afl->fsrv.out_file);
+  if (afl->fsrv.out_file) { ck_free(afl->fsrv.out_file); }
   ck_free(afl->sync_id);
   if (afl->q_testcase_cache) { ck_free(afl->q_testcase_cache); }
   afl_state_deinit(afl);

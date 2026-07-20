@@ -152,6 +152,7 @@ Minimization settings:
   -e            - solve for edge coverage only, ignore hit counts
 
 For additional tips, please consult README.md.
+This script cannot read filenames that end with a space ' '.
 
 Environment variables used:
 AFL_KEEP_TRACES: leave the temporary <out_dir>\.traces directory
@@ -190,14 +191,15 @@ if [ "$AFL_ALLOW_TMP" = "" ]; then
 
 fi
 
-# If @@ is specified, but there's no -f, let's come up with a temporary input
+# If placeholder is specified, but there's no -f, let's come up with a temporary input
 # file name.
+PLACEHOLDER="${AFL_INPUT_PLACEHOLDER:-@@}"
 
 TRACE_DIR="$OUT_DIR/.traces"
 
 if [ "$STDIN_FILE" = "" ]; then
 
-  if echo "$*" | grep -qF '@@'; then
+  if echo "$*" | grep -qF "$PLACEHOLDER"; then
     STDIN_FILE="$TRACE_DIR/.cur_input"
   fi
 

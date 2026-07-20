@@ -5,12 +5,12 @@
    Originally written by Michal Zalewski
 
    Now maintained by Marc Heuse <mh@mh-sec.de>,
-                     Heiko Eißfeldt <heiko.eissfeldt@hexco.de>,
+                     Heiko Eissfeldt <heiko.eissfeldt@hexco.de>,
                      Andrea Fioraldi <andreafioraldi@gmail.com>,
                      Dominik Maier <mail@dmnk.co>
 
    Copyright 2016, 2017 Google Inc. All rights reserved.
-   Copyright 2019-2024 AFLplusplus Project. All rights reserved.
+   Copyright 2019-2026 AFLplusplus Project. All rights reserved.
 
    Licensed under the Apache License, Version 2.0 (the "License");
    you may not use this file except in compliance with the License.
@@ -49,6 +49,14 @@ typedef uint128_t         u128;
 #define FS_ERROR_OLD_CMPLOG 32
 #define FS_ERROR_OLD_CMPLOG_QEMU 64
 
+/* New Forkserver */
+#define FS_NEW_VERSION_MIN 1
+#define FS_NEW_VERSION_MAX 1
+#define FS_NEW_ERROR 0xeffe0000
+#define FS_NEW_OPT_MAPSIZE 0x00000001      // parameter: 32 bit value
+#define FS_NEW_OPT_SHDMEM_FUZZ 0x00000002  // parameter: none
+#define FS_NEW_OPT_AUTODICT 0x00000800     // autodictionary data
+
 /* Reporting options */
 #define FS_OPT_ENABLED 0x80000001
 #define FS_OPT_MAPSIZE 0x40000000
@@ -56,6 +64,7 @@ typedef uint128_t         u128;
 #define FS_OPT_AUTODICT 0x10000000
 #define FS_OPT_SHDMEM_FUZZ 0x01000000
 #define FS_OPT_NEWCMPLOG 0x02000000
+#define FS_OPT_IJON 0x04000000
 #define FS_OPT_OLD_AFLPP_WORKAROUND 0x0f000000
 // FS_OPT_MAX_MAPSIZE is 8388608 = 0x800000 = 2^23 = 1 << 23
 #define FS_OPT_MAX_MAPSIZE ((0x00fffffeU >> 1) + 1)
@@ -147,11 +156,59 @@ typedef int128_t s128;
   ({                                           \
                                                \
     char *d = (char *)(_x), *s = (char *)(_y); \
-    u32   i, l = (_l)-1;                       \
+    u32   i, l = (_l) - 1;                     \
     for (i = 0; i <= l; i++)                   \
       d[l - i] = s[i];                         \
                                                \
   })
+
+#define EXTRACT16(_s, _o)      \
+  ({                           \
+                               \
+    u8 *s = (u8 *)(_s) + (_o); \
+    u16 _ret = s[1];           \
+    _ret = (_ret << 8) | s[0]; \
+    _ret;                      \
+                               \
+  })
+
+#define EXTRACT32(_s, _o)      \
+  ({                           \
+                               \
+    u8 *s = (u8 *)(_s) + (_o); \
+    u32 _ret = s[3];           \
+    _ret = (_ret << 8) | s[2]; \
+    _ret = (_ret << 8) | s[1]; \
+    _ret = (_ret << 8) | s[0]; \
+    _ret;                      \
+                               \
+  })
+
+#define INSERT16(_d, _o, _x)   \
+  {                            \
+                               \
+    u8 *d = (u8 *)(_d) + (_o); \
+    u16 x = _x;                \
+    d[0] = x & 0xFF;           \
+    x >>= 8;                   \
+    d[1] = x & 0xFF;           \
+                               \
+  }
+
+#define INSERT32(_d, _o, _x)   \
+  {                            \
+                               \
+    u8 *d = (u8 *)(_d) + (_o); \
+    u32 x = _x;                \
+    d[0] = x & 0xFF;           \
+    x >>= 8;                   \
+    d[1] = x & 0xFF;           \
+    x >>= 8;                   \
+    d[2] = x & 0xFF;           \
+    x >>= 8;                   \
+    d[3] = x & 0xFF;           \
+                               \
+  }
 
 #ifdef AFL_LLVM_PASS
   #if defined(__linux__) || !defined(__ANDROID__)
@@ -164,10 +221,10 @@ typedef int128_t s128;
 #else
   #if defined(__linux__) || !defined(__ANDROID__)
     #define SR(s) (srandom(s))
-    #define R(x) (random() % (x))
+    #define AFL_R(x) (random() % (x))
   #else
     #define SR(s) ((void)s)
-    #define R(x) (arc4random_uniform(x))
+    #define AFL_R(x) (arc4random_uniform(x))
   #endif
 #endif                                                    /* ^AFL_LLVM_PASS */
 
@@ -191,6 +248,21 @@ typedef int128_t s128;
     #define unlikely(_x) __builtin_expect(!!(_x), 0)
   #endif
 #endif
+
+/* Module map entry for tracking loaded modules and their edge ranges */
+#ifdef __AFL_CODE_COVERAGE
+  #define MAX_AFL_MODULES 256
+
+typedef struct module_entry {
+
+  char name[4096];                                    /* Module name (path) */
+  u32  start_id;                                           /* First edge ID */
+  u32  stop_id;                                             /* Last edge ID */
+  u8   loaded;                                          /* Module is loaded */
+
+} module_entry_t;
+
+#endif                                               /* __AFL_CODE_COVERAGE */
 
 #endif                                                   /* ! _HAVE_TYPES_H */
 
