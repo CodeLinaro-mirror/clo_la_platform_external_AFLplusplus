@@ -15,6 +15,10 @@
 #include <cmath>
 
 #include <llvm/Support/raw_ostream.h>
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/ADT/StringRef.h"
 
 #define IS_EXTERN extern
 #include "afl-llvm-common.h"
@@ -25,6 +29,51 @@ static std::list<std::string> allowListFiles;
 static std::list<std::string> allowListFunctions;
 static std::list<std::string> denyListFiles;
 static std::list<std::string> denyListFunctions;
+
+unsigned int calcCyclomaticComplexity(llvm::Function *F) {
+
+  unsigned int numBlocks = 0;
+  unsigned int numEdges = 0;
+  unsigned int numCalls = 0;
+
+  // Iterate through each basic block in the function
+  for (BasicBlock &BB : *F) {
+
+    // count all nodes == basic blocks
+    numBlocks++;
+    // Count the number of successors (outgoing edges)
+    for (BasicBlock *Succ : successors(&BB)) {
+
+      // count edges for CC
+      numEdges++;
+      (void)(Succ);
+
+    }
+
+    for (Instruction &I : BB) {
+
+      // every call is also an edge, so we need to count the calls too
+      if (isa<CallInst>(&I) || isa<InvokeInst>(&I)) { numCalls++; }
+
+    }
+
+  }
+
+  // Cyclomatic Complexity V(G) = E - N + 2P
+  // For a single function, P (number of connected components) is 1
+  // Calls are considered to be an edge
+  unsigned int CC = 2 + numCalls + numEdges - numBlocks;
+
+  // if (debug) {
+
+  fprintf(stderr, "CyclomaticComplexity for %s: %u\n",
+          F->getName().str().c_str(), CC);
+
+  //}
+
+  return CC;
+
+}
 
 char *getBBName(const llvm::BasicBlock *BB) {
 
@@ -40,10 +89,7 @@ char *getBBName(const llvm::BasicBlock *BB) {
   std::string        Str;
   raw_string_ostream OS(Str);
 
-#if LLVM_VERSION_MAJOR >= 4 || \
-    (LLVM_VERSION_MAJOR == 3 && LLVM_VERSION_MINOR >= 7)
   BB->printAsOperand(OS, false);
-#endif
   name = strdup(OS.str().c_str());
   return name;
 
@@ -91,7 +137,11 @@ bool isIgnoreFunction(const llvm::Function *F) {
 
   for (auto const &ignoreListFunc : ignoreList) {
 
+#if LLVM_VERSION_MAJOR >= 19
+    if (F->getName().starts_with(ignoreListFunc)) { return true; }
+#else
     if (F->getName().startswith(ignoreListFunc)) { return true; }
+#endif
 
   }
 
@@ -108,7 +158,7 @@ bool isIgnoreFunction(const llvm::Function *F) {
   // mangled name of the user-written function
   for (auto const &ignoreListFunc : ignoreSubstringList) {
 
-    // hexcoder: F->getName().contains() not avaiilable in llvm 3.8.0
+    // hexcoder: F->getName().contains() not available in llvm 3.8.0
     if (StringRef::npos != F->getName().find(ignoreListFunc)) { return true; }
 
   }
@@ -118,6 +168,10 @@ bool isIgnoreFunction(const llvm::Function *F) {
 }
 
 void initInstrumentList() {
+
+  static int init = 0;
+  if (init) return;
+  init = 1;
 
   char *allowlist = getenv("AFL_LLVM_ALLOWLIST");
   if (!allowlist) allowlist = getenv("AFL_LLVM_INSTRUMENT_FILE");
@@ -201,7 +255,7 @@ void initInstrumentList() {
 
     if (debug)
       DEBUGF("loaded allowlist with %zu file and %zu function entries\n",
-             allowListFiles.size() / 4, allowListFunctions.size() / 4);
+             allowListFiles.size(), allowListFunctions.size());
 
   }
 
@@ -276,7 +330,7 @@ void initInstrumentList() {
 
     if (debug)
       DEBUGF("loaded denylist with %zu file and %zu function entries\n",
-             denyListFiles.size() / 4, denyListFunctions.size() / 4);
+             denyListFiles.size(), denyListFunctions.size());
 
   }
 
@@ -285,9 +339,6 @@ void initInstrumentList() {
 void scanForDangerousFunctions(llvm::Module *M) {
 
   if (!M) return;
-
-#if LLVM_VERSION_MAJOR >= 4 || \
-    (LLVM_VERSION_MAJOR == 3 && LLVM_VERSION_MINOR >= 9)
 
   for (GlobalIFunc &IF : M->ifuncs()) {
 
@@ -319,8 +370,12 @@ void scanForDangerousFunctions(llvm::Module *M) {
 
           if (CS->getNumOperands() >= 2) {
 
-            if (CS->getOperand(1)->isNullValue())
-              break;  // Found a null terminator, stop here.
+            // Skip null entries - these can appear when constructor functions
+            // are removed by optimization passes (e.g., GlobalDCE) or during
+            // LTO linking without the array being compacted.
+            // See LLVM's CtorUtils.cpp which also uses continue for null
+            // entries.
+            if (CS->getOperand(1)->isNullValue()) continue;
 
             ConstantInt *CI = dyn_cast<ConstantInt>(CS->getOperand(0));
             int          Priority = CI ? CI->getSExtValue() : 0;
@@ -355,8 +410,6 @@ void scanForDangerousFunctions(llvm::Module *M) {
 
   }
 
-#endif
-
 }
 
 static std::string getSourceName(llvm::Function *F) {
@@ -367,8 +420,6 @@ static std::string getSourceName(llvm::Function *F) {
   IRBuilder<>          IRB(&(*IP));
   DebugLoc             Loc = IP->getDebugLoc();
 
-#if LLVM_VERSION_MAJOR >= 4 || \
-    (LLVM_VERSION_MAJOR == 3 && LLVM_VERSION_MINOR >= 7)
   if (Loc) {
 
     StringRef   instFilename;
@@ -388,20 +439,6 @@ static std::string getSourceName(llvm::Function *F) {
     return instFilename.str();
 
   }
-
-#else
-  if (!Loc.isUnknown()) {
-
-    DILocation cDILoc(Loc.getAsMDNode(F->getContext()));
-
-    StringRef instFilename = cDILoc.getFilename();
-
-    /* Continue only if we know where we actually are */
-    return instFilename.str();
-
-  }
-
-#endif
 
   return std::string("");
 
@@ -601,6 +638,254 @@ unsigned long long int calculateCollisions(uint32_t edges) {
   unsigned long long int empty = step4;
   unsigned long long int collisions = edges - (MAP_SIZE - empty);
   return collisions;
+
+}
+
+bool isDecisionUse(const Value *Cond) {
+
+  SmallVector<const Value *, 8> Worklist;
+  SmallPtrSet<const Value *, 8> Visited;
+
+  Worklist.push_back(Cond);
+
+  while (!Worklist.empty()) {
+
+    const Value *V = Worklist.pop_back_val();
+    if (!Visited.insert(V).second) continue;
+
+    for (const User *U : V->users()) {
+
+      if (const auto *BI = dyn_cast<BranchInst>(U)) {
+
+        if (BI->isConditional() && BI->getCondition() == V) return true;
+
+      } else if (const auto *SI = dyn_cast<SelectInst>(U)) {
+
+        if (SI->getCondition() == V) return true;
+
+      } else if (const auto *SW = dyn_cast<SwitchInst>(U)) {
+
+        if (SW->getCondition() == V) return true;
+
+        /*
+
+              } else if (const auto *CB = dyn_cast<CallBase>(U)) {
+
+                const Function *F = CB->getCalledFunction();
+                if (!F)
+                  continue;
+                Intrinsic::ID IID = F->getIntrinsicID();
+                if (IID == Intrinsic::assume ||
+                    IID == Intrinsic::experimental_guard ||
+                    IID == Intrinsic::expect)
+                  return true;
+        */
+
+      } else if (const auto *BO = dyn_cast<BinaryOperator>(U)) {
+
+        if (BO->getType()->isIntegerTy(1)) Worklist.push_back(BO);
+
+      } else if (const auto *PN = dyn_cast<PHINode>(U)) {
+
+        if (PN->getType()->isIntegerTy(1)) return true;
+
+      } else if (const auto *Cast = dyn_cast<CastInst>(U)) {
+
+        if (Cast->getDestTy()->isIntegerTy(1) ||
+            Cast->getSrcTy()->isIntegerTy(1))
+          Worklist.push_back(Cast);
+
+      } else if (const auto *FI = dyn_cast<FreezeInst>(U)) {
+
+        if (FI->getType()->isIntegerTy(1)) Worklist.push_back(FI);
+
+      }
+
+    }
+
+  }
+
+  return false;
+
+}
+
+bool isAflCovInterestingInstruction(Instruction &I) {
+
+  switch (I.getOpcode()) {
+
+    case Instruction::ICmp:
+    case Instruction::FCmp: {
+
+      const Value *Cond = &I;
+      Type        *Ty = Cond->getType();
+      if (Ty->isIntegerTy(1) ||
+          (Ty->isVectorTy() && Ty->getScalarType()->isIntegerTy(1))) {
+
+        if (isDecisionUse(Cond)) return false;
+
+      }
+
+      return true;
+
+    }
+
+    case Instruction::Select: {
+
+      auto   selectInst = dyn_cast<SelectInst>(&I);
+      Value *condition = selectInst->getCondition();
+      auto   t = condition->getType();
+
+      if (t->getTypeID() == llvm::Type::IntegerTyID) return true;
+
+      return false;
+
+    }
+
+    case Instruction::AtomicCmpXchg:
+      return true;
+
+    case Instruction::AtomicRMW: {
+
+      auto *RMW = dyn_cast<AtomicRMWInst>(&I);
+      if (!RMW) return false;
+
+      AtomicRMWInst::BinOp Op = RMW->getOperation();
+
+      return Op == AtomicRMWInst::Min || Op == AtomicRMWInst::Max ||
+             Op == AtomicRMWInst::UMin || Op == AtomicRMWInst::UMax;
+
+    }
+
+    default:
+      return false;
+
+  }
+
+}
+
+bool isExecCall(llvm::Instruction *IN) {
+
+  llvm::CallInst *callInst = llvm::dyn_cast<llvm::CallInst>(IN);
+  if (!callInst) return false;
+
+  llvm::Function *Callee = callInst->getCalledFunction();
+  if (!Callee || !Callee->hasName() || Callee->isIntrinsic()) return false;
+
+  return llvm::StringSwitch<bool>(Callee->getName())
+      .Cases("execve", "execl", "execlp", "execle", true)
+      .Cases("execv", "execvp", "execvP", "execvpe", true)
+      .Cases("fexecve", "execveat", true)
+      .Cases("posix_spawn", "posix_spawnp", true)
+      .Cases("system", "popen", true)
+      .Default(false);
+
+}
+
+std::pair<bool, bool> detectIJONUsage(Module &M) {
+
+  bool uses_ijon_functions = false;
+  bool uses_ijon_state = false;
+
+  // Scan for IJON function calls to determine if we need IJON symbols
+  for (auto &F : M) {
+
+    for (auto &BB : F) {
+
+      for (auto &I : BB) {
+
+        Function *calledFunc = nullptr;
+
+        // Check both CallInst and InvokeInst
+        if (auto *call = dyn_cast<CallInst>(&I)) {
+
+          calledFunc = dyn_cast<Function>(call->getCalledOperand());
+
+        } else if (auto *invoke = dyn_cast<InvokeInst>(&I)) {
+
+          calledFunc = dyn_cast<Function>(invoke->getCalledOperand());
+
+        }
+
+        if (!calledFunc) continue;
+
+        StringRef funcName = calledFunc->getName();
+#if LLVM_VERSION_MAJOR >= 18
+        if (!funcName.starts_with("ijon_")) continue;
+#else
+        if (!funcName.startswith("ijon_")) continue;
+#endif
+
+        // Check for state-aware functions (only ijon_xor_state)
+        if (funcName == "ijon_xor_state") {
+
+          uses_ijon_functions = true;
+          uses_ijon_state = true;
+          break;
+
+        }
+
+        // Check for other IJON functions (max/min/set/inc)
+        if (funcName == "ijon_max" || funcName == "ijon_min" ||
+            funcName == "ijon_set" || funcName == "ijon_inc" ||
+            funcName == "ijon_max_variadic" ||
+            funcName == "ijon_min_variadic") {
+
+          uses_ijon_functions = true;
+          // Don't break - keep looking for ijon_xor_state
+          continue;
+
+        }
+
+        // Ignore helper functions (ijon_hash*, ijon_strdist, etc.)
+#if LLVM_VERSION_MAJOR >= 18
+        if (funcName.starts_with("ijon_hash") || funcName == "ijon_strdist") {
+
+#else
+        if (funcName.startswith("ijon_hash") || funcName == "ijon_strdist") {
+
+#endif
+          continue;
+
+        }
+
+      }
+
+      if (uses_ijon_state) break;
+
+    }
+
+    if (uses_ijon_state) break;
+
+  }
+
+  return {uses_ijon_functions, uses_ijon_state};
+
+}
+
+void createIJONEnabledGlobal(Module &M, Type *Int32Ty) {
+
+  if (M.getNamedGlobal("__afl_ijon_enabled")) return;
+  Constant *One32 = ConstantInt::get(Int32Ty, 1);
+  new GlobalVariable(M, Int32Ty, false, GlobalValue::ExternalLinkage, One32,
+                     "__afl_ijon_enabled");
+
+}
+
+GlobalVariable *createIJONStateGlobal(Module &M, Type *Int32Ty,
+                                      bool uses_ijon_state) {
+
+  if (!uses_ijon_state) return nullptr;
+
+  if (auto *Existing = M.getNamedGlobal("__afl_ijon_state")) return Existing;
+
+#if defined(__ANDROID__) || defined(__HAIKU__) || defined(NO_TLS)
+  return new GlobalVariable(M, Int32Ty, false, GlobalValue::ExternalLinkage, 0,
+                            "__afl_ijon_state");
+#else
+  return new GlobalVariable(M, Int32Ty, false, GlobalValue::ExternalLinkage, 0,
+                            "__afl_ijon_state", 0,
+                            GlobalVariable::GeneralDynamicTLSModel, 0, false);
+#endif
 
 }
 

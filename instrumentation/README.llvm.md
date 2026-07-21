@@ -7,11 +7,11 @@ For the GCC-based instrumentation, see
 
 ## 1) Introduction
 
-! llvm_mode works with llvm versions 3.8 up to 17 - but 13+ is recommended !
+! llvm_mode works with llvm versions 14 up to 21 - but 18+ is recommended !
 
 The code in this directory allows you to instrument programs for AFL++ using
 true compiler-level instrumentation, instead of the more crude assembly-level
-rewriting approach taken by afl-gcc and afl-clang. This has several interesting
+rewriting approach taken by obsolete afl-gcc and afl-clang. This has several interesting
 properties:
 
 - The compiler can make many optimizations that are hard to pull off when
@@ -32,18 +32,18 @@ properties:
   will *not* work with GCC (see ../gcc_plugin/ for an alternative once it is
   available).
 
-Once this implementation is shown to be sufficiently robust and portable, it
-will probably replace afl-clang. For now, it can be built separately and
-co-exists with the original code.
+For clarity, note that this approach _replaces_ using the variable
+[`AFL_INST_RATIO`](https://aflplus.plus/docs/env_variables/).
 
 The idea and much of the initial implementation came from Laszlo Szekeres.
 
 ## 2a) How to use this - short
 
-Set the `LLVM_CONFIG` variable to the clang version you want to use, e.g.:
+Rebuild afl++ with the `LLVM_CONFIG` variable set to the clang version
+you want to use, e.g.:
 
 ```
-LLVM_CONFIG=llvm-config-9 make
+LLVM_CONFIG=llvm-config-21 make
 ```
 
 In case you have your own compiled llvm version specify the full path:
@@ -57,13 +57,14 @@ old c++ libraries. In this case usually switching to gcc/g++ to compile
 llvm_mode will work:
 
 ```
-LLVM_CONFIG=llvm-config-7 REAL_CC=gcc REAL_CXX=g++ make
+LLVM_CONFIG=llvm-config-21 REAL_CC=gcc REAL_CXX=g++ make
 ```
 
 It is highly recommended to use the newest clang version you can put your hands
 on :)
 
-Then look at [README.persistent_mode.md](README.persistent_mode.md).
+Then look at [README.persistent_mode.md](README.persistent_mode.md).  It's worth
+checking whether your current build has already been built appropriately.
 
 ## 2b) How to use this - long
 
@@ -105,7 +106,7 @@ also use afl-cc/afl-c++ and instead direct it to use LLVM instrumentation by
 either setting `AFL_CC_COMPILER=LLVM` or pass the parameter `--afl-llvm` via
 CFLAGS/CXXFLAGS/CPPFLAGS.
 
-The tool honors roughly the same environmental variables as afl-gcc (see
+The tool supports a lot of environmental variables(see
 [docs/env_variables.md](../docs/env_variables.md)). This includes
 `AFL_USE_ASAN`, `AFL_HARDEN`, and `AFL_DONT_OPTIMIZE`. However, `AFL_INST_RATIO`
 is not honored as it does not serve a good purpose with the more effective
@@ -254,10 +255,6 @@ low cost (one instruction per edge).
 
 (The alternative of saturated counters has been tested also and proved to be
 inferior in terms of path discovery.)
-
-This is implemented in afl-gcc and afl-gcc-fast, however, for llvm_mode this is
-optional if multithread safe counters are selected or the llvm version is below
-9 - as there are severe performance costs in these cases.
 
 If you want to enable this for llvm versions below 9 or thread safe counters,
 then set
